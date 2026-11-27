@@ -6,12 +6,26 @@ from .anharmonic_sampling import (
     PhasedPeriodicScan, PhasedRotorDipole, evaluate_rotor_samples, phase_periodic_scan, resample_periodic,
 )
 from .harmonic import HarmonicSpectrum, harmonic_spectrum
+from .anharmonic_energy import EnergyModeAssessment, assess_anharmonic_energy_mode
+from .coupling_samples import CouplingSlopes, phase_matched_coupling_slopes
+from .ic import (
+    ICBroadening, ICChannel, ICPreparation, ICResult, load_ic_channel, prepare_ic_channel, prepare_tda_ic_channel,
+    run_prepared_ic, save_ic_channel,
+)
+from .isc import (
+    ISCBroadening, ISCChannel, ISCPreparation, ISCResult, load_isc_channel, prepare_isc_channel,
+    prepare_reverse_isc_channel, run_prepared_isc, save_isc_channel,
+)
+from .nonradiative_energy import EnergyCorrectedNonradiativeResult, run_energy_corrected_nonradiative
+from .tda_derivative_coupling import TDAPairDerivativeCoupling, analytic_tda_pair_derivative_coupling
 from .molecular_tda_hessian import MolecularTDAHessian, analytic_molecular_tda_hessian
 from .phosphorescence import (
     PhosphorescenceResult, VibronicPhosphorescenceResult, run_prepared_phosphorescence,
     spin_orbit_dipole_derivatives, spin_orbit_phosphorescence,
 )
-from .pyscf_soc import PySCFTDASOC, assemble_pyscf_tda_soc, run_pyscf_tda_soc
+from .pyscf_soc import (
+    GroundTripletSOC, PySCFTDASOC, analytic_tda_ground_triplet_soc, assemble_pyscf_tda_soc, run_pyscf_tda_soc,
+)
 from .tda_soc_response import TDASOCResponse, tda_soc_response
 from .rotor_coordinates import (
     bond_rotation, map_transported_spectators, project_spectator_modes, project_torsion,
@@ -27,6 +41,14 @@ from .vibrational_mixing import VibrationalMixingResult, mix_vibrational_states
 from .workflow import VibronicResult, WorkflowIncomplete, run_prepared_ah, run_vibronic
 
 __all__ = [
+    "EnergyModeAssessment", "EnergyCorrectedNonradiativeResult", "assess_anharmonic_energy_mode",
+    "run_energy_corrected_nonradiative", "CouplingSlopes", "phase_matched_coupling_slopes",
+    "ICBroadening", "ICChannel", "ICPreparation", "ICResult", "load_ic_channel", "prepare_ic_channel",
+    "prepare_tda_ic_channel", "run_prepared_ic", "save_ic_channel",
+    "ISCBroadening", "ISCChannel", "ISCPreparation", "ISCResult", "load_isc_channel", "prepare_isc_channel",
+    "prepare_reverse_isc_channel", "run_prepared_isc", "save_isc_channel",
+    "GroundTripletSOC", "TDAPairDerivativeCoupling", "analytic_tda_ground_triplet_soc",
+    "analytic_tda_pair_derivative_coupling",
     "AnharmonicSpectrum", "DVRResult", "HarmonicSpectators", "HarmonicSpectrum",
     "MolecularTDAHessian", "PhasedPeriodicScan", "PhasedRotorDipole", "PhosphorescenceResult", "UKSTripletEndpoint",
     "TDADipoleResult", "ThermalSeparableSpectrum", "VibrationalMixingResult", "VibronicResult", "WorkflowIncomplete",

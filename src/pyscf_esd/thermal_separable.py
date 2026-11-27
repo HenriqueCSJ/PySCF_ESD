@@ -76,6 +76,13 @@ class _HarmonicSidebands:
     strength: _FloatVector
 
 
+def _bargmann_log_determinant(matrix):
+    # Each eigenvalue stays in the unit disk. Sum principal logs to continue
+    # the determinant square root without phase jumps.
+    eigenvalues = np.linalg.eigvals(matrix)
+    return np.sum(np.log1p(eigenvalues) + np.log1p(-eigenvalues), axis=-1)
+
+
 @dataclass(frozen=True)
 class _HarmonicCharacteristic:
     """Gaussian evaluation of the squared-overlap thermal generating function."""
@@ -134,10 +141,7 @@ class _HarmonicCharacteristic:
             )
             if self.constant_quadratic is None:
                 matrix = half_activity[:, :, None] * self.quadratic * half_activity[:, None, :]
-                eigenvalues = np.linalg.eigvals(matrix)
-                # Each eigenvalue stays in the unit disk. Sum principal logs
-                # to continue the determinant square root without phase jumps.
-                determinant = np.sum(np.log1p(eigenvalues) + np.log1p(-eigenvalues), axis=1)
+                determinant = _bargmann_log_determinant(matrix)
             else:
                 matrix = None
                 determinant = self.constant_quadratic.log_determinant
@@ -149,8 +153,8 @@ class _HarmonicCharacteristic:
             raise ValueError("the harmonic characteristic function exceeds the numerical range")
         return result
 
-    def log_moment(self, parameter: float) -> float:
-        """Return log E[exp(parameter*energy)] or infinity outside its convergence domain."""
+    def log_moment(self, parameter: float, *, quadratic_margin: float = 0.0) -> float:
+        """Return log E[exp(parameter*energy)] inside the requested domain margin."""
         if not self.energy.size:
             return 0.0
         with np.errstate(over="ignore", under="ignore"):
@@ -163,7 +167,7 @@ class _HarmonicCharacteristic:
             if not np.all(np.isfinite(matrix)):
                 return np.inf
             eigenvalues = np.linalg.eigvalsh(matrix)
-            if np.max(np.abs(eigenvalues)) >= 1:
+            if np.max(np.abs(eigenvalues)) >= 1 - quadratic_margin:
                 return np.inf
             determinant = np.log1p(-eigenvalues**2).sum()
         else:

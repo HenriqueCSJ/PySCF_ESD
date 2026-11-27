@@ -158,8 +158,36 @@ def adiabatic_hessian(
     principal angle of about 2.56 degrees. Increasing it explicitly
     accepts larger changes to the projected coordinate relation.
     """
+    model = _adiabatic_hessian_parameters(
+        ground_mol, excited_mol, ground_hessian, excited_hessian,
+        ground_energy_hartree=ground_energy_hartree, excited_energy_hartree=excited_energy_hartree,
+        ground_gradient=ground_gradient, excited_gradient=excited_gradient, masses_amu=masses_amu,
+        stationary_tolerance=stationary_tolerance, subspace_tolerance=subspace_tolerance,
+    )
+    if model.gap_00_hartree <= 0:
+        raise ValueError("adiabatic-Hessian model requires a finite, positive 0-0 gap")
+    return model
+
+
+def _adiabatic_hessian_parameters(
+    ground_mol: Mole,
+    excited_mol: Mole,
+    ground_hessian: ArrayLike,
+    excited_hessian: ArrayLike,
+    *,
+    ground_energy_hartree: float,
+    excited_energy_hartree: float,
+    ground_gradient: ArrayLike,
+    excited_gradient: ArrayLike,
+    masses_amu: ArrayLike | None,
+    stationary_tolerance: float,
+    subspace_tolerance: float,
+    surface_labels: tuple[str, str] = ("ground", "excited"),
+) -> AdiabaticHessianParameters:
+    """Prepare the two harmonic coordinate systems and their signed origin."""
     from pyscf.data.nist import AMU2AU
 
+    label0, label1 = surface_labels
     natm = ground_mol.natm
     if natm < 2 or excited_mol.natm != natm:
         raise ValueError("adiabatic-Hessian analysis requires matching molecules with at least two atoms")
@@ -180,9 +208,9 @@ def adiabatic_hessian(
             raise ValueError("the two Mole inputs must have matching atom-ordered masses")
     mass = _validated_masses(masses_amu, natm)
 
-    energy0 = float(_as_real_array(ground_energy_hartree, (), "ground total energy"))
-    energy1 = float(_as_real_array(excited_energy_hartree, (), "excited total energy"))
-    for name, gradient in (("ground", ground_gradient), ("excited", excited_gradient)):
+    energy0 = float(_as_real_array(ground_energy_hartree, (), f"{label0} total energy"))
+    energy1 = float(_as_real_array(excited_energy_hartree, (), f"{label1} total energy"))
+    for name, gradient in ((label0, ground_gradient), (label1, excited_gradient)):
         gradient = _as_real_array(gradient, (natm, 3), f"{name} gradient")
         maximum = np.max(np.linalg.norm(gradient, axis=1))
         if maximum > stationary_tolerance:
@@ -191,10 +219,10 @@ def adiabatic_hessian(
                 f"gradient norm {maximum:.3g} Hartree/bohr exceeds {stationary_tolerance:.3g}"
             )
 
-    hessian0 = _symmetric_hessian(ground_hessian, natm, "ground Hessian")
-    hessian1 = _symmetric_hessian(excited_hessian, natm, "excited Hessian")
-    coords0 = _as_real_array(ground_mol.atom_coords(), (natm, 3), "ground coordinates")
-    coords1 = _as_real_array(excited_mol.atom_coords(), (natm, 3), "excited coordinates")
+    hessian0 = _symmetric_hessian(ground_hessian, natm, f"{label0} Hessian")
+    hessian1 = _symmetric_hessian(excited_hessian, natm, f"{label1} Hessian")
+    coords0 = _as_real_array(ground_mol.atom_coords(), (natm, 3), f"{label0} coordinates")
+    coords1 = _as_real_array(excited_mol.atom_coords(), (natm, 3), f"{label1} coordinates")
     center0 = np.average(coords0, weights=mass, axis=0)
     center1 = np.average(coords1, weights=mass, axis=0)
     centered0 = coords0 - center0
@@ -206,8 +234,8 @@ def adiabatic_hessian(
     translation = center0 - center1 @ alignment
 
     sqrt_mass = np.sqrt(mass) * np.sqrt(AMU2AU)
-    omega0, modes0 = _stationary_modes(centered0, hessian0, sqrt_mass, "ground")
-    omega1, modes1 = _stationary_modes(centered1, hessian1, sqrt_mass, "excited")
+    omega0, modes0 = _stationary_modes(centered0, hessian0, sqrt_mass, label0)
+    omega1, modes1 = _stationary_modes(centered1, hessian1, sqrt_mass, label1)
     if omega0.size != omega1.size:
         raise ValueError("the two geometries must have the same vibrational dimension")
     aligned_modes1 = (modes1.T.reshape(-1, natm, 3) @ alignment).reshape(omega1.size, -1).T
@@ -229,8 +257,8 @@ def adiabatic_hessian(
         np.linalg.norm(displacement - aligned_modes1 @ shift),
     )
     gap = float(energy1 - energy0 + 0.5 * (omega1.sum() - omega0.sum()))
-    if not np.isfinite(gap) or gap <= 0:
-        raise ValueError("adiabatic-Hessian model requires a finite, positive 0-0 gap")
+    if not np.isfinite(gap):
+        raise ValueError("adiabatic-Hessian model requires a finite 0-0 gap")
 
     return AdiabaticHessianParameters(
         ground_frequencies_hartree=omega0,
