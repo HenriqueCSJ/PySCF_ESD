@@ -6,6 +6,7 @@ import unittest
 import numpy as np
 
 from pyscf_esd.pyscf_adapter import adiabatic_hessian
+from pyscf_esd.isc import prepare_isc_channel
 
 
 def _molecule(coords, symbols=("O", "H", "H")):
@@ -90,6 +91,35 @@ class AdiabaticHessianTests(unittest.TestCase):
         )
         inputs.update(kwargs)
         return adiabatic_hessian(**inputs)
+
+    def test_isc_signed_gap_and_cartesian_slopes_at_final_native_minimum(self):
+        # The prepared ISC state descends in energy. Use independent analytic
+        # model Hessians and the rotated native frame of the final surface.
+        optical = self.parameters()
+        slopes_native = (1 + 2j) * self.jacobian
+        channel = prepare_isc_channel(
+            self.ground, self.excited, self.hessian0, self.hessian1,
+            initial_energy_hartree=-76.1, final_energy_hartree=-76.3,
+            initial_gradient=np.zeros((3, 3)), final_gradient=np.zeros((3, 3)),
+            soc_hartree=[1e-6, 2e-6j, -3e-6], soc_cartesian_derivatives_hartree_per_bohr=slopes_native,
+            expansion_origin="final", masses_amu=self.mass, final_state="T2", final_character="tracked triplet",
+        )
+        self.assertAlmostEqual(channel.electronic_gap_hartree, -0.2)
+        self.assertAlmostEqual(channel.zero_point_correction_hartree, 0.002)
+        self.assertAlmostEqual(channel.gap_00_hartree, -0.198)
+        self.assertEqual(channel.final_state, "T2")
+        self.assertEqual(channel.final_character, "tracked triplet")
+        np.testing.assert_allclose(channel.rotation, optical.rotation)
+        np.testing.assert_allclose(channel.shift_au, optical.shift_au)
+        expected_modes = (self.modes1.T.reshape(-1, 3, 3) @ self.native_frame) / self.sqrt_mass[:, None]
+        expected_slopes = np.einsum("kax,axs->ks", expected_modes, slopes_native)
+        # The input model eigenvectors may differ from the diagonalizer's by
+        # signed unit phases. Recover them from the independently built modes.
+        mode_sign = np.sign(np.einsum("kax,kax->k", optical.excited_cartesian_mode_derivatives_au,
+                                       expected_modes @ self.native_frame.T))
+        np.testing.assert_allclose(channel.soc_derivatives, mode_sign[:, None] * expected_slopes, atol=1e-14)
+        with self.assertRaisesRegex(ValueError, "positive 0-0 gap"):
+            self.parameters(ground_energy_hartree=-76.1, excited_energy_hartree=-76.3)
 
     def test_distinct_minima_frequencies_alignment_and_signed_affine_relation(self):
         result = self.parameters()

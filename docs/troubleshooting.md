@@ -90,7 +90,7 @@ For prepared derivatives, retain the geometry, atom order, masses, electronic me
 
 At finite temperature, the initial basis must represent its Boltzmann population. The final basis must cover dipole strength. Positive-photon moments qualify the observables with energy weighting. Absorption uses M₁, radiative emission rate uses M₃ and emitted power uses M₄. High-energy tails can matter more for these totals than for the visual envelope.
 
-Inspect `basis_attempts`, `target_coverage`, `spectral_status` and each spectrum's `positive_photon_moments` report. Increase the vibrational budgets only when these fields identify a truncated basis.
+Inspect `retained_basis` for the cutoffs and achieved coverage of each spectrum, including partial results. `basis_attempts` lists the evaluated bases in order. A trade between initial and final cutoffs can leave the retained spectrum on an earlier attempt. Compare `target_coverage` and `spectral_status` with the separate `positive_photon_moments` reports before increasing the vibrational budgets.
 
 ```bash
 pyscf-esd molecule.xyz --model ah --temperature 298 \
@@ -102,6 +102,8 @@ More overlaps increase runtime and memory use. Compare successive totals, centro
 ## Automatic anharmonic screening
 
 `auto` reports whether its sampled model was accepted as harmonic, corrected with a supported local anharmonic model, or unsupported. Inspect `diagnostics["anharmonic"]` and its recorded reasons. A constrained one-well local expansion may fail on a periodic torsion, a double well or strong multimode coupling.
+
+When a cut first calls for a local multimode correction, the progress output includes the minimum padded state count for even the vibrational ground level and the VCI cap. With 17 modes, three padding quanta require 1,140 states against a cap of 1,100. The final `diagnostics["anharmonic"]["vci_basis"]` also records `surface_eligible`. Check the screening reasons for failures of the local potential. A basis within the cap can still be too small for the requested vibrational range and coverage.
 
 If a harmonic comparison is scientifically useful, request a separate `--model ah` run and retain its model label. For a large-amplitude coordinate, assemble the [prepared rotor or coupled potential](prepared-data.md) and converge its nuclear grid and thermal coverage.
 

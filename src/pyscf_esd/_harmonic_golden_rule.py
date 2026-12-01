@@ -9,6 +9,7 @@ from typing import Literal
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ._output import report_progress
 from .harmonic import (
     _KB_HARTREE_PER_K, _amplitude_array, _fc_overlaps, _fock_states,
     _harmonic_state_count, _real_array, _squared_magnitude,
@@ -302,6 +303,7 @@ def _correlation_rate(channel, preparation, occupation, broadening, operator, cl
     final = channel.final_frequencies_hartree
     diagnostics = {"integrated_strength_hartree2": closure.tolist()}
     if not np.any(channel.shift_au) and np.array_equal(final[:, None] * channel.rotation, channel.rotation * omega):
+        report_progress("Equivalent harmonic surfaces  |  evaluating the origin and sidebands", level=2)
         rate = _matched_hamiltonian_rate(channel, occupation, broadening, operator)
         diagnostics["accepting_state_window"] = "exact origin and sidebands"
         return rate, np.zeros_like(rate), diagnostics
@@ -337,6 +339,7 @@ def _correlation_rate(channel, preparation, occupation, broadening, operator, cl
     if points > max_time_points:
         raise ValueError(f"correlation refinement needs {points} samples and exceeds max_time_points")
     time = fine_step * np.arange(points)
+    report_progress(f"Evaluating the harmonic correlation  |  {points:,} fine time-grid points", level=2)
     characteristic = _harmonic_characteristic(channel, preparation, operator, time, max_projection_states)
     if not np.allclose(characteristic[0], closure, rtol=1e-8, atol=1e-10 * float(closure[3].max())):
         raise ValueError("the harmonic characteristic does not satisfy coupling closure at zero time")
@@ -364,6 +367,7 @@ def _correlation_rate(channel, preparation, occupation, broadening, operator, cl
         probe_step = time_step / sqrt(2)
         probe_count = 2 * ceil(half_count * sqrt(2) / 2) + 1
         probe_time = probe_step * np.arange(probe_count)
+        report_progress(f"Checking sampling on an independent grid  |  {probe_count:,} points", level=2)
         probe_trace = _harmonic_characteristic(channel, preparation, operator, probe_time, max_projection_states)
         probe_envelope = broadening._fourier(probe_time) * np.exp(-1j * probe_time * gap)
         probe_integrand = (probe_trace * probe_envelope[:, None, None]).real
@@ -410,6 +414,7 @@ def _run_rate(
     occupation = preparation._mean_occupation(omega)
     closure = _closure(occupation, operator)
     if method == "explicit":
+        report_progress("Summing explicit vibrational states under the supplied cutoffs", level=2)
         rate, error, diagnostics = _explicit_rate(
             channel, preparation, broadening, operator, closure,
             _integer(initial_max_quanta, "initial_max_quanta"), _integer(final_max_quanta, "final_max_quanta"),

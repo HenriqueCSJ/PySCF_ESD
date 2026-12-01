@@ -1,6 +1,6 @@
 # Numerical results
 
-PySCF ESD writes assigned transitions, radiative observables, relaxation energies and convergence information. Read `diagnostics.json` first, then `properties.json` and the CSV filenames listed in the diagnostics. The [comparison guide](spectral-comparison.md) covers plotting, broadening and energy alignment.
+Open `report.txt` for the final physical results. The first section gives the spectral observables and their convergence. The following sections provide the available electronic roots, molecular structures, mode properties, intensity decomposition and numerical bounds. Use `properties.json` for full numerical precision, the listed CSVs for individual transitions and curves, and `diagnostics.json` for solver history. The [comparison guide](spectral-comparison.md) covers plotting, broadening and energy alignment.
 
 ## Read an existing calculation
 
@@ -15,6 +15,11 @@ diagnostics = json.loads((folder / "diagnostics.json").read_text(encoding="utf-8
 print("Run status", diagnostics["status"])
 for process, files in diagnostics.get("spectra", {}).items():
     print(process, files["coverage_status"], files["sticks"])
+    basis = diagnostics.get("diagnostics", {}).get("retained_basis", {}).get(process)
+    if basis is not None:
+        print("Initial and final cutoffs", basis["initial_max_quanta"], basis["final_max_quanta"])
+        print("Population coverage", basis["initial_population_coverage"])
+        print("Dipole-strength coverage", basis["final_dipole_strength_coverage"])
 
 properties_path = folder / diagnostics.get("physical_properties", "properties.json")
 if properties_path.exists():
@@ -24,7 +29,9 @@ if properties_path.exists():
             print(process, name, moment["status"], moment.get("coverage_lower_bound"))
 ```
 
-A run can stop before a usable spectrum exists and write only `diagnostics.json`. Its failure information explains which stage stopped. An incomplete result can retain assigned lines and their physical sums. The convergence status determines whether those sums have reached the requested coverage.
+A recorded incomplete run includes the stopping reason and all physical results retained up to that point. If a direction has no usable spectrum, its optical observables remain unavailable. Early input and filesystem errors can occur before a report exists.
+
+The cutoffs in `diagnostics.retained_basis` belong to the exported sticks. The optional Gaussian profile uses those same sticks. The separate [all-quanta harmonic profile API](api-reference.md#thermal_harmonic_spectrum) produces an envelope without line assignments.
 
 ## Get the rate and lifetime
 
@@ -34,7 +41,7 @@ Request emission or both directions. This example uses analytic GPU AH at 298 K.
 pyscf-esd molecule.xyz --backend gpu --model ah --process both --temperature 298 --output run.esd
 ```
 
-The terminal prints a short summary. To get precise values from an existing run, read `run.esd/properties.json`.
+The terminal prints the absorption and emission summaries, including prominent assigned lines and the status of each radiative observable. To get precise values from an existing run, read `run.esd/properties.json`.
 
 ```python
 import json
@@ -66,14 +73,17 @@ Paths below start at the root of `properties.json` or `result.physical_propertie
 - **Electronic energies.** `electronic_relaxation.electronic_energies_hartree` gives four energies at the two optimized geometries. `electronic_relaxation.energy_differences_cm^-1` gives vertical absorption, vertical emission, the adiabatic electronic gap, excited-state relaxation, and ground-state deformation. The harmonic origin and zero-point correction are `harmonic_reference.harmonic_00_cm^-1` and `harmonic_reference.harmonic_zpe_shift_cm^-1`.
 - **Normal modes.** `harmonic_reference.ground_at_excited.modes` and `harmonic_reference.excited_at_ground.modes` give frequencies, displacements, Huang–Rhys factors, quadratic reorganization energies, and HT dipole scales where available. Find the Duschinsky matrix at `harmonic_reference.duschinsky_rows_excited_columns_ground` and the comparison of quadratic and direct deformation energies at `harmonic_cross_minimum_check`.
 - **Intensity decomposition.** In each direction, `condon_herzberg_teller` gives the weighted Condon and HT contributions and their signed interference. `final_mode_statistics` gives the mean final occupation and signal fraction involving each harmonic mode or spectator. Combination lines can contribute to multiple modes.
+- **Band character.** The report gives the retained energy range with nonzero signal, the fraction in an identifiable 0–0 line and the fraction from initially excited vibrations when the assignments permit it. The Cartesian transition-strength tensor and signal fractions use the recorded molecular axes. The energy of a line or centroid can also be read as its equivalent vacuum wavelength.
+- **Electronic structure.** Where available, `electronic_model`, `molecular_structure`, `electronic_states` and `state_tracking` identify the settings, isotope masses, endpoint coordinates, computed singlet roots, vertical dipole and oscillator strengths, frontier orbital energies, selected-state gradients and tracking quality. For native restricted TDA roots the report lists up to five leading occupied-to-virtual orbital pairs, their one-based MO indices and their fractions of the root's squared amplitude. The listed fraction indicates how much of a mixed excitation the displayed pairs explain. These assignments use the orbitals at that geometry. A VG calculation has one electronic reference geometry. A prepared archive exposes the data supplied with it.
+- **Vibrational model.** The harmonic reference includes the two zero-point energies, summed Huang–Rhys factors, signed transition dipoles, their normal-coordinate derivatives and the origin used for the emission operator when supplied. The `anharmonic` section records applicable fit errors, selected corrections, solver and convergence information for screened or anharmonic runs.
 
-Check `diagnostics.json` for the effective method, state tracking, derivatives and convergence. Each spectrum summary reports coverage for the initial population and final dipole strength, plus separate `positive_photon_moments` checks for absorption strength (`M1`) or emission rate and power (`M3`, `M4`). Each moment sums population times squared dipole times the corresponding power of positive photon energy in Hartree. The harmonic checks report the retained sum, upper bounds for omitted initial and final states, and a lower bound on the fraction captured. The `status` can be `complete`, `incomplete`, or `unassessed`. A reported rate always comes from the retained sticks and their original populations. Interpret its reciprocal using the `M3` status. An unsuccessful run with no usable spectrum may write only `diagnostics.json`.
+Each spectrum summary reports coverage for the initial population and final dipole strength, plus separate `positive_photon_moments` checks for absorption strength (`M1`) or emission rate and power (`M3`, `M4`). Each moment sums population times squared dipole times the corresponding power of positive photon energy in Hartree. The harmonic checks report the retained sum, upper bounds for omitted initial and final states, and a lower bound on the fraction captured. The `status` can be `complete`, `incomplete`, or `unassessed`. A reported rate uses the retained sticks and their original populations. Interpret its reciprocal using the `M3` status.
 
 ## Get every line from CSV
 
 `absorption_sticks.csv` and `emission_sticks.csv` each contain one row per retained transition. Partial files carry `_partial` before `_sticks.csv` or `_profile.csv`. The stick columns include:
 
-- `energy_hartree` and `wavenumber_cm^-1`. Multiply Hartree by 27.211386245981 to get eV.
+- `energy_hartree`, `energy_eV`, `wavenumber_cm^-1` and the equivalent `vacuum_wavelength_nm`.
 - `population`, `dipole_strength_au^2`, and the Cartesian `transition_dipole_*_au` components where available.
 - `oscillator_strength` and `population_weighted_oscillator_strength` for absorption.
 - `vacuum_einstein_a_s^-1` for the intrinsic emission line rate, `population_weighted_vacuum_einstein_a_s^-1` for its contribution to $k_f$, and `population_weighted_vacuum_radiant_power_w` for its power contribution.
@@ -83,6 +93,14 @@ Check `diagnostics.json` for the effective method, state tracking, derivatives a
 Sum the population-weighted Einstein coefficients over the emission CSV to recover the total rate. To get one initial level's rate, sum its intrinsic Einstein coefficients. The standard Gaussian profile CSVs contain relative photon-weighted densities per cm⁻¹. `--sigma 0` still produces sticks and their numerical report. Integrated rates and oscillator strengths come from the sticks and are independent of display broadening.
 
 The `population` column repeats the initial-state population on each line from that state. Sum each distinct initial population once when measuring represented population. Use the population-weighted rate columns directly when measuring the total emission rate.
+
+### Absolute optical profiles
+
+Positive `--sigma` and nonzero signal produce an additional `absorption_absolute_profile.csv` or `emission_absolute_profile.csv`. An incomplete direction carries `_partial` before `_absolute_profile.csv`. All profiles share a wavenumber axis in cm⁻¹.
+
+- The absorption file gives oscillator-strength density per cm⁻¹, absorption cross section in cm² per molecule and decadic molar absorptivity in L mol⁻¹ cm⁻¹. For wavenumber in cm⁻¹, multiply the oscillator-strength density by π times the classical electron radius in cm to get the cross section. Multiply that cross section by the Avogadro constant divided by 1000 ln(10) to obtain molar absorptivity. This is the isotropic vacuum optical convention, including for electronic surfaces computed with C-PCM. [NIST classical electron radius](https://physics.nist.gov/cgi-bin/cuu/Value?re)
+- The emission file gives spontaneous photon-rate density in s⁻¹ per cm⁻¹ and radiant-power density in W per cm⁻¹, per molecule in the emitting electronic state. Each line's photon energy enters its power before Gaussian broadening. Integrating over the displayed grid recovers the retained totals up to quadrature and clipped Gaussian tails. The CLI samples positive wavenumbers and truncates individual Gaussians at six standard deviations.
+- The summary identifies the strongest envelope peak and measures its width between interpolated half-height crossings of the connected peak containing the sampled maximum. It gives the number of separate regions reaching that half height. A width is unavailable if the grid misses a crossing. The Gaussian kernel FWHM is reported separately. Heights and envelope widths depend on the chosen broadening. The listed peak wavelength is the reciprocal conversion of the peak's wavenumber. A density plotted per nm requires its own Jacobian.
 
 ```python
 import csv
@@ -125,9 +143,13 @@ each_line_contribution = lines.population_weighted_einstein_a_s_inverse
 
 For low-level harmonic or anharmonic sticks, use `esd.summarize_spectral_properties({"emission": emission_sticks})`. Coverage is `unassessed` unless the caller supplies an assessed status. The in-memory report includes the stick properties. The CLI derives its Gaussian peak summaries when it generates the profiles.
 
+Use `esd.write_physical_report(result, "report.txt")` or `esd.write_physical_report(result, "properties.json")` to export a Python result. The writer also accepts a saved properties dictionary. For example, `esd.write_physical_report(json.loads(Path("properties.json").read_text(encoding="utf-8")), "report.txt")` renders the values present in an older run. Replaying a saved harmonic model can supply additional nuclear and spectral observables without electronic preparation.
+
 For prepared AH phosphorescence, `result.physical_properties` gives the vacuum radiative rates and lifetimes, per-sublevel 0–0 origins, dominant lines, and the Condon and Herzberg–Teller terms when present. The [phosphorescence guide](phosphorescence.md) shows how to obtain both the vertical electronic rates and the vibronic results.
 
 ## Thermal profiles and prepared rotors
+
+Both thermal profile results and the experimental `harmonic_trace_moments` result support `.physical_properties` and `write_physical_report`. The profile report gives the grid and broadening, peak and centroid, dipole strengths, optical integrals and available coverage. The numerical curves remain available on the result object. The trace report gives M0–M4 with the signed all-line moment, nonpositive-energy tail bound, numerical error estimate and individually qualified positive-photon result. These methods can report integrated quantities without assigning individual transitions.
 
 For `thermal_harmonic_spectrum` or `thermal_separable_spectrum`, use `positive_photon_weighted_strength`. It is the integral of the positive-photon-energy signal weighted by $E$ for absorption and $E^3$ for emission, with $E$ in Hartree. Multiply by $2/3$ for total oscillator strength or by $4\alpha^3/(3t_{\mathrm{au}})$ for the vacuum radiative rate. The same factors convert the returned profile density to physical units.
 

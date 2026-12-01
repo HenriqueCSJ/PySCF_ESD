@@ -169,8 +169,11 @@ class PreparedAHTests(unittest.TestCase):
         tried = [(call.kwargs["initial_max_quanta"], call.kwargs["final_max_quanta"]) for call in solve.call_args_list]
         self.assertEqual(len(tried), len(set(tried)))
         self.assertNotIn((2, 1), tried)
-        attempts = error.exception.diagnostics["basis_attempts"]["emission"]
+        diagnostics = error.exception.diagnostics
+        attempts = diagnostics["basis_attempts"]["emission"]
         first, best, last = attempts[0], attempts[1], attempts[-1]
+        self.assertEqual(diagnostics["retained_basis"]["emission"], best)
+        self.assertNotEqual(diagnostics["retained_basis"]["emission"], last)
         self.assertGreaterEqual(first["initial_population_coverage"], .995)
         self.assertGreaterEqual(first["final_dipole_strength_coverage"], .995)
         self.assertEqual(first["positive_photon_moments"]["M3"]["status"], "incomplete")
@@ -179,12 +182,14 @@ class PreparedAHTests(unittest.TestCase):
         self.assertLess(rate_cold, 1.1e-7)
         self.assertLess(last["final_dipole_strength_coverage"], .005)
         partial = error.exception.partial_spectra["emission"]
+        self.assertEqual(partial.initial_population_coverage, best["initial_population_coverage"])
         self.assertEqual(partial.final_dipole_strength_coverage, best["final_dipole_strength_coverage"])
         self.assertEqual(partial.positive_photon_moments[4].coverage_lower_bound,
                          best["positive_photon_moments"]["M4"]["coverage_lower_bound"])
 
         result = run_prepared_ah(parameters, [0, 0, 0], **options)
         final = result.diagnostics["basis_attempts"]["emission"][-1]
+        self.assertEqual(result.diagnostics["retained_basis"]["emission"], final)
         self.assertGreater(final["initial_max_quanta"], first["initial_max_quanta"])
         report = result.physical_properties["spectra"]["emission"]
         occupation = ratio / (1 - ratio)

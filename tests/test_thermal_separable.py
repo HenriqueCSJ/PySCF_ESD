@@ -1,13 +1,17 @@
-import unittest
 from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
 
 import numpy as np
 
+from pyscf_esd import format_physical_report, write_physical_report
 from pyscf_esd.anharmonic import HarmonicSpectators, _spectator_factors, anharmonic_spectrum
 from pyscf_esd.anharmonic_dvr import solve_dvr
 from pyscf_esd.harmonic import _KB_HARTREE_PER_K
-from pyscf_esd.spectral_properties import HARTREE_TO_WAVENUMBER
-from pyscf_esd.thermal_separable import _harmonic_characteristic, thermal_separable_spectrum
+from pyscf_esd.spectral_properties import HARTREE_TO_WAVENUMBER, spectral_line_properties
+from pyscf_esd.thermal_separable import _harmonic_characteristic, thermal_harmonic_spectrum, thermal_separable_spectrum
 
 
 CM = HARTREE_TO_WAVENUMBER
@@ -81,7 +85,47 @@ class ThermalSeparableTests(unittest.TestCase):
         self.assertAlmostEqual(spectrum.initial_population_coverage, 1)
         self.assertAlmostEqual(spectrum.final_dipole_strength_coverage, 1)
         self.assertLess(spectrum.negative_weight_grid_fraction, 1e-8)
+        report = spectrum.physical_properties
+        self.assertEqual(report["model_used"], "thermal_separable_spectrum")
+        self.assertEqual(report["gaussian_grid"]["points"], len(axis))
+        self.assertAlmostEqual(report["gaussian_grid"]["peak"]["position"]["cm_inverse"], axis[np.argmax(reference)],
+                               delta=spectrum.step_cm_inverse)
+        self.assertIsNone(report["positive_photon_dipole_strength_au2"])
+        physical = spectral_line_properties(sticks, process)
+        if process == "absorption":
+            np.testing.assert_allclose(report["population_weighted_oscillator_strength_sum"],
+                                       physical.population_weighted_oscillator_strength.sum(), rtol=2e-7, atol=0)
+        else:
+            np.testing.assert_allclose(report["vacuum_radiative_rate_s_inverse"],
+                                       physical.population_weighted_einstein_a_s_inverse.sum(), rtol=2e-7, atol=0)
+            np.testing.assert_allclose(report["vacuum_radiant_power_w_per_excited_molecule"],
+                                       physical.population_weighted_radiant_power_w.sum(), rtol=2e-7, atol=0)
+            self.assertAlmostEqual(report["vacuum_radiative_lifetime_s"] * report["vacuum_radiative_rate_s_inverse"], 1)
 
+    def test_harmonic_report_roundtrip_distinguishes_profile_and_photon_strengths(self):
+        omega = 0.01
+        result = thermal_harmonic_spectrum(
+            [omega], [omega], gap_00_hartree=-omega / 2, process="emission",
+            transition_dipole_au=[1j, 0, 0], dipole_derivatives_au=[[0, np.sqrt(2 * omega), 0]],
+            temperature_kelvin=0, fwhm_cm_inverse=40, include_dipole_strength_density=True,
+        )
+        props = result.physical_properties
+        self.assertEqual(props["model_used"], "thermal_harmonic_spectrum")
+        self.assertAlmostEqual(props["signed_dipole_strength_au2"], 2)
+        self.assertAlmostEqual(props["positive_photon_dipole_strength_au2"], 1)
+        self.assertAlmostEqual(props["pre_broadening_centroid_energy"]["hartree"], omega / 2)
+        self.assertAlmostEqual(props["positive_photon_weighted_strength"], (omega / 2)**3)
+        grid = props["gaussian_grid"]
+        self.assertAlmostEqual(grid["kernel_fwhm"]["cm_inverse"], 40)
+        self.assertTrue(grid["has_dipole_strength_density"])
+        self.assertEqual(grid["peak"]["photon_weighted_density_per_cm_inverse"],
+                         np.max(result.photon_weighted_density_per_cm_inverse))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "thermal.json"
+            write_physical_report(result, path)
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(loaded, props)
+            self.assertEqual(format_physical_report(loaded), format_physical_report(result))
 
     def test_no_spectators_recovers_requested_gaussian_fwhm_at_absolute_origin(self):
         grid = np.linspace(0, 2 * np.pi, 8, endpoint=False)
@@ -117,3 +161,9 @@ class ThermalSeparableTests(unittest.TestCase):
         self.assertEqual(spectrum.positive_photon_weighted_strength, 0)
         self.assertIsNone(spectrum.centroid_cm_inverse)
         self.assertFalse(np.any(spectrum.photon_weighted_density_per_cm_inverse))
+        report = spectrum.physical_properties
+        self.assertIsNone(report["gaussian_grid"]["peak"])
+        self.assertIsNone(report["pre_broadening_centroid_energy"])
+        self.assertEqual(report["population_weighted_oscillator_strength_sum"], 0)
+        self.assertEqual(report["positive_photon_dipole_strength_au2"], 0)
+        self.assertIsNone(report["origin_00_energy"]["vacuum_wavelength_nm"])

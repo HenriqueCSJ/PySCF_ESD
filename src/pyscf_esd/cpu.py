@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Literal, Sequence
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ._output import configure_pyscf_logging
+
 if TYPE_CHECKING:
     from pyscf.dft.rks import RKS
     from pyscf.gto import Mole
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
 _MAX_DENSE_TDA_DIMENSION = 256
 _TDA_RESPONSE_BLOCK_SIZE = 16
 _MAX_DENSE_STABILITY_DIMENSION = 24
+_MAX_COMPLETE_STABILITY_DIMENSION = 512
 _RKS_SPIN_PROBE_MIN_DIMENSION = 256
 _STABILITY_EIGEN_TOL = 1e-7
 _STABILITY_CUTOFF = -1e-5  # PySCF's threshold in its native orbital-Hessian scaling.
@@ -183,6 +186,76 @@ class ElectronicPoint:
         return bool(internal), bool(external)
 
 
+def _dominant_orbital_pairs(amplitudes) -> list[dict]:
+    """Largest occupied-to-virtual weights in each restricted TDA eigenvector."""
+    roots = []
+    for root, amplitude in enumerate(amplitudes, start=1):
+        nocc, nvir = amplitude.shape
+        weights = np.square(amplitude).ravel()
+        weights /= weights.sum()  # PySCF's restricted X has squared norm 1/2.
+        pairs = []
+        # A stable sort breaks ties by occupied MO and then virtual MO.
+        for index in np.argsort(-weights, kind="stable")[:5]:
+            if weights[index] == 0:
+                break
+            occupied, virtual = divmod(int(index), nvir)
+            pairs.append({
+                "occupied_mo": occupied + 1, "virtual_mo": nocc + virtual + 1,
+                "weight_fraction": float(weights[index]),
+            })
+        roots.append({
+            "singlet_root": root, "pairs": pairs,
+            "listed_weight_fraction": sum(pair["weight_fraction"] for pair in pairs),
+        })
+    return roots
+
+
+def _singlet_root_properties(point: ElectronicPoint, root: int, selected_dipole) -> dict:
+    """Describe the solved singlets without another energy, derivative or dipole evaluation.
+
+    The caller supplies the tracked target dipole in the common ground Cartesian frame.
+    Squared moments for the other roots are invariant under phase changes and rotations.
+    """
+    energies = np.asarray(point.excitation_energies_hartree)
+    dipoles = np.asarray(point.transition_dipoles_au)
+    strengths = np.einsum("rc,rc->r", dipoles, dipoles)
+    neighbors = np.delete(energies, root)
+    result = {
+        "selected_singlet_root": int(root + 1),
+        "excitation_energies_hartree": energies.tolist(),
+        "transition_dipole_strengths_au2": strengths.tolist(),
+        "length_gauge_oscillator_strengths": ((2 / 3) * energies * strengths).tolist(),
+        "dominant_orbital_pairs_by_root": _dominant_orbital_pairs(point.amplitudes),
+        "selected_excitation_hartree": float(energies[root]),
+        "selected_transition_dipole_au": np.asarray(selected_dipole).tolist(),
+        "nearest_solved_root_gap_hartree": float(np.min(abs(neighbors - energies[root]))) if neighbors.size else None,
+        "scf_residual_hartree": float(point.scf_residual),
+        "tda_residuals_hartree": np.asarray(point.tda_residuals).tolist(),
+    }
+    mo_energies = getattr(getattr(point, "_mean_field", None), "mo_energy", None)
+    if mo_energies is not None and 0 < point.nocc < len(mo_energies):
+        homo = float(mo_energies[point.nocc - 1])
+        lumo = float(mo_energies[point.nocc])
+        result["restricted_reference_orbitals"] = {
+            "occupied_count": int(point.nocc), "virtual_count": len(mo_energies) - int(point.nocc),
+            "homo_hartree": homo, "lumo_hartree": lumo, "lumo_minus_homo_hartree": lumo - homo,
+        }
+    return result
+
+
+def _pcm_settings(point: ElectronicPoint) -> dict:
+    """Read the actual equilibrium cavity used by the native GPU solvent workflow."""
+    pcm = getattr(getattr(point, "_mean_field", None), "with_solvent", None)
+    if pcm is None:
+        return {}
+    return {"solvent_parameters": {
+        "method": pcm.method, "equilibrium_solvation": bool(pcm.equilibrium_solvation),
+        "static_relative_permittivity": float(pcm.get_eps()), "lebedev_order": int(pcm.lebedev_order),
+        "surface_discretization": pcm.surface_discretization_method, "vdw_scale": float(pcm.vdw_scale),
+        "probe_radius_bohr": float(pcm.r_probe),
+    }}
+
+
 def _stability_options(mean_field) -> dict:
     occupied = int((mean_field.mo_occ > 0).sum())
     pairs = (len(mean_field.mo_occ) - occupied) * occupied
@@ -337,6 +410,26 @@ class _StabilityCurvature:
     below_threshold_direction: NDArray[np.float64] | None
 
 
+def _dense_stability_curvature(apply, dimension: int, threshold: float) -> _StabilityCurvature:
+    """Resolve the whole rotation space from scalar native Hessian actions."""
+    matrix = np.column_stack([apply(axis) for axis in np.eye(dimension)])
+    if np.linalg.norm(matrix - matrix.T, ord=np.inf) > _STABILITY_EIGEN_TOL:
+        raise ElectronicConvergenceError("The orbital Hessian is not symmetric to the eigensolver tolerance.")
+    try:
+        _, vectors = np.linalg.eigh((matrix + matrix.T) * 0.5)
+    except np.linalg.LinAlgError as error:
+        raise ElectronicConvergenceError("Dense orbital-Hessian diagonalization failed.") from error
+    mode = vectors[:, 0]
+    product = apply(mode)
+    curvature = float(mode @ product)
+    residual = float(np.linalg.norm(product - curvature * mode))
+    if curvature < threshold:
+        return _StabilityCurvature(curvature, residual, mode)
+    if residual <= _STABILITY_EIGEN_TOL and curvature - residual >= threshold:
+        return _StabilityCurvature(curvature, residual, None)
+    raise ElectronicConvergenceError("The lowest orbital curvature could not be resolved at the cutoff.")
+
+
 def _stability_curvature(
     operator, diagonal: NDArray[np.float64], threshold: float, *, block_operator=None, probe_low_gap: bool = False,
 ) -> _StabilityCurvature:
@@ -373,22 +466,7 @@ def _stability_curvature(
             return [apply(row) for row in rows]
 
     if dimension <= _MAX_DENSE_STABILITY_DIMENSION:
-        matrix = np.column_stack([apply(axis) for axis in np.eye(dimension)])
-        if np.linalg.norm(matrix - matrix.T, ord=np.inf) > _STABILITY_EIGEN_TOL:
-            raise ElectronicConvergenceError("The orbital Hessian is not symmetric to the eigensolver tolerance.")
-        try:
-            _, vectors = np.linalg.eigh((matrix + matrix.T) * 0.5)
-        except np.linalg.LinAlgError as error:
-            raise ElectronicConvergenceError("Dense orbital-Hessian diagonalization failed.") from error
-        mode = vectors[:, 0]
-        product = matrix @ mode
-        curvature = float(mode @ product)
-        residual = float(np.linalg.norm(product - curvature * mode))
-        if curvature < threshold:
-            return _StabilityCurvature(curvature, residual, mode)
-        if residual <= _STABILITY_EIGEN_TOL and curvature - residual >= threshold:
-            return _StabilityCurvature(curvature, residual, None)
-        raise ElectronicConvergenceError("The lowest orbital curvature could not be resolved at the cutoff.")
+        return _dense_stability_curvature(apply, dimension, threshold)
 
     from pyscf import lib
     from pyscf.lib.linalg_helper import LinearDependenceError
@@ -414,7 +492,9 @@ def _stability_curvature(
     random = np.random.default_rng(0)
     lowest_verified = np.inf
     confirmations = 0
-    for max_cycle, max_space, use_guesses in ((50, 16, True), (100, 32, False), (100, 32, True)):
+    complete = dimension <= _MAX_COMPLETE_STABILITY_DIMENSION
+    attempts = ((50, 16, True), (100, 32, False), (100, 32, True))
+    for max_cycle, max_space, use_guesses in (attempts[:1] if complete else attempts):
         # Mix coordinate or Ritz guesses into full-support probes. Providing
         # exact low-gap or prior Ritz vectors as separate seeds can stop the
         # solver before it explores another Hessian block.
@@ -469,6 +549,11 @@ def _stability_curvature(
             confirmations += 1
             if confirmations == 2:
                 return _StabilityCurvature(curvature, residual, None)
+    if complete:
+        # Positive Ritz pairs can miss a lower eigenspace even when their
+        # residuals vanish. Base the tractable positive decision on the full
+        # native matrix; a batched trial can only help find a negative witness.
+        return _dense_stability_curvature(apply, dimension, threshold)
     raise ElectronicConvergenceError("Independent starts did not confirm the lowest orbital-Hessian curvature.")
 
 
@@ -503,9 +588,11 @@ def assess_rks_stability(
     """Check internal, real-to-complex and spin-breaking stability in one CPU RKS reference.
 
     Requires native convergence and an independently recomputed SCF residual.
-    Positive qualification needs the verified lowest mode of every channel above
-    the requested margin. A reported failure curvature can be a Rayleigh
-    witness. Its eigenpair residual indicates how far it is from an eigenmode.
+    Each channel must clear the requested margin. For channels that require a
+    general eigensolve, positive checks through 512 rotations use the full native
+    Hessian. Larger spaces use independent matrix-free starts and native residual
+    checks to estimate the lowest curvature. A failure can report a Rayleigh
+    witness whose residual measures how far it is from an eigenmode.
     """
     from pyscf.dft import libxc
     from pyscf.dft.rks import RKS
@@ -729,6 +816,7 @@ def build_molecule(symbols: Sequence[str], coordinates_bohr: ArrayLike, settings
         atom=list(zip(elements, coordinates)), unit="Bohr", basis=settings.basis,
         charge=int(settings.charge), spin=0, symmetry=False, verbose=0,
     )
+    configure_pyscf_logging(mol)
     if mol.nao_nr() <= mol.nelectron // 2:
         raise ValueError("the basis must provide at least one virtual orbital")
     return mol
@@ -745,11 +833,16 @@ def solve_point(
     """Run RKS and singlet TDA at one point. Derivatives are explicitly requested later."""
     mol = build_molecule(symbols, coordinates_bohr, settings)
     mean_field, residual, attempts = _solve_reference(mol, settings, previous)
+    return _solve_tda(mol, settings, mean_field, residual, attempts, vg_target_index=_vg_target_index)
+
+
+def _solve_tda(mol, settings, mean_field, residual, attempts, *, vg_target_index=None) -> ElectronicPoint:
+    """Complete an electronic point using an already converged reference."""
     nocc = mol.nelectron // 2
     nmo = mean_field.mo_coeff.shape[1]
     nvir = nmo - nocc
-    if _vg_target_index is not None:
-        count = _vg_root_count(settings.nstates, _vg_target_index, nocc * nvir)
+    if vg_target_index is not None:
+        count = _vg_root_count(settings.nstates, vg_target_index, nocc * nvir)
         if count != settings.nstates:
             settings = replace(settings, nstates=count)
     elif settings.nstates > nocc * nvir:

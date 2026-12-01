@@ -1,6 +1,7 @@
 """Physical units and population conventions for vibronic spectral summaries."""
 
 import json
+from dataclasses import replace
 from math import pi, sqrt
 from types import SimpleNamespace
 import unittest
@@ -48,8 +49,63 @@ class SpectralPropertiesTests(unittest.TestCase):
         summary = summarize_spectral_properties({"emission": spectrum})["spectra"]["emission"]
         self.assertAlmostEqual(summary["centroid_energy"]["ev"], 2.5)
         self.assertAlmostEqual(summary["centroid_energy"]["cm_inverse"], energy_joule / (hbar * 2 * pi * speed_of_light * 100))
+        wavelength_nm = 2 * pi * hbar * speed_of_light / energy_joule * 1e9
+        np.testing.assert_allclose(summary["strongest_line"]["photon_energy"]["vacuum_wavelength_nm"], wavelength_nm)
+        self.assertNotIn("vacuum_wavelength_nm", summary["energy_standard_deviation"])
         self.assertEqual(summary["energy_standard_deviation"]["hartree"], 0)
         self.assertNotIn("initial_assignment", summary["dominant_lines"][0])
+
+    def test_bright_band_wavelengths_initial_population_and_dipole_tensor(self):
+        # The dark and unpopulated lines lie outside the observable spectrum.
+        vectors = np.array([[0, 0, 0], [1, 1j, 0], [0, 1, 1], [1, 0, 0]])
+        spectrum = HarmonicSpectrum(
+            np.array([.02, .10, .20, .90]), np.array([[0], [0], [1], [3]]),
+            np.array([[2], [0], [1], [0]]), np.array([.6, .6, .4, 0]),
+            np.array([0., 2., 2., 1.]), .9, .95, vectors,
+        )
+        for process, order in (("absorption", 1), ("emission", 3)):
+            with self.subTest(process=process):
+                report = summarize_spectral_properties(
+                    {process: spectrum}, spectral_status={process: "incomplete"}, max_dominant_lines=0,
+                    assignment_scheme="harmonic_quanta",
+                )["spectra"][process]
+                origin_signal = .6 * .10**order
+                hot_signal = .4 * .20**order
+                total = 2 * (origin_signal + hot_signal)
+                self.assertEqual(report["coverage_status"], "incomplete")
+                self.assertEqual(report["dominant_lines"], [])
+                self.assertEqual(report["strongest_line"]["stick_index"], 2)
+                self.assertAlmostEqual(report["origin_00_line"]["weight_fraction"], 2 * origin_signal / total)
+                self.assertAlmostEqual(report["excited_initial_vibration_weight_fraction"], 2 * hot_signal / total)
+                band = report["retained_signal_energy_range"]
+                self.assertEqual(band["minimum"]["hartree"], .10)
+                self.assertEqual(band["maximum"]["hartree"], .20)
+                self.assertAlmostEqual(band["maximum"]["vacuum_wavelength_nm"] * 2,
+                                       band["minimum"]["vacuum_wavelength_nm"])
+                centroid = report["centroid_energy"]
+                self.assertAlmostEqual(centroid["vacuum_wavelength_nm"] * centroid["cm_inverse"], 1e7)
+                tensor = report["cartesian_dipole_strength"]
+                np.testing.assert_allclose(tensor["real"], [[.6, 0, 0], [0, 1, .4], [0, .4, .4]], atol=1e-15)
+                np.testing.assert_allclose(tensor["imaginary"], [[0, -.6, 0], [.6, 0, 0], [0, 0, 0]], atol=1e-15)
+                np.testing.assert_allclose(tensor["signal_fraction_xyz"],
+                                           np.array([origin_signal, origin_signal + hot_signal, hot_signal]) / total)
+                self.assertAlmostEqual(np.trace(tensor["real"]), report["population_weighted_dipole_strength_sum_au2"])
+                json.dumps(report, allow_nan=False)
+
+        # A different phase convention for each initial/final pair leaves the tensor unchanged.
+        phases = np.exp(1j * np.arange(4))
+        phased = replace(spectrum, transition_dipole_au=vectors * phases[:, None])
+        report = summarize_spectral_properties({"emission": phased})["spectra"]["emission"]
+        np.testing.assert_allclose(report["cartesian_dipole_strength"]["imaginary"], tensor["imaginary"], atol=1e-15)
+        np.testing.assert_allclose(report["cartesian_dipole_strength"]["real"], tensor["real"], atol=1e-15)
+
+        for unavailable, status in ((vectors[:, :2], "unavailable_cartesian_vectors"),
+                                    (vectors * 2, "inconsistent_dipole_strength")):
+            reported = summarize_spectral_properties(
+                {"absorption": replace(spectrum, transition_dipole_au=unavailable)},
+            )["spectra"]["absorption"]
+            self.assertEqual(reported["cartesian_dipole_strength"], {"status": status})
+            self.assertNotIn("transition_dipole_au", reported["strongest_line"])
 
     def test_paired_moments_mode_fractions_and_emitter_rates(self):
         absorption = HarmonicSpectrum(
@@ -127,6 +183,10 @@ class SpectralPropertiesTests(unittest.TestCase):
         self.assertIsNone(e["vacuum_radiative_lifetime_s"])
         self.assertIsNone(e["emitting_vibrational_states"][0]["vacuum_radiative_lifetime_s"])
         self.assertIsNone(e["energy_standard_deviation"])
+        self.assertIsNone(e["retained_signal_energy_range"])
+        self.assertIsNone(e["strongest_line"])
+        self.assertIsNone(e["excited_initial_vibration_weight_fraction"])
+        self.assertIsNone(e["origin_00_line"]["weight_fraction"])
         self.assertEqual(e["dominant_lines"], [])
         self.assertEqual(e["origin_00_line"]["photon_energy"]["hartree"], 0.11)
         self.assertIsNone(report["paired"]["absorption_minus_emission_strongest_stick_energy"])

@@ -9,6 +9,52 @@ from unittest.mock import patch
 import numpy as np
 
 
+class MixedOperatorSymmetryTests(unittest.TestCase):
+    def test_mixed_term_is_symmetric_before_mirroring(self):
+        from pyscf_esd.molecular_tda_hessian import _mixed_operator_matrix
+
+        values = np.array([[0.1, 2e-9, 0.3], [0.0, 0.4, 0.5], [0.3, 0.5, 0.6]])
+        calls, progress = [], []
+
+        def evaluate(i, j):
+            calls.append((i, j))
+            return values[i, j]
+
+        def collect_progress(*event):
+            progress.append(event)
+
+        default, unchecked = _mixed_operator_matrix(
+            3, evaluate, check_mixed_symmetry=False, progress=collect_progress,
+        )
+        self.assertIsNone(unchecked)
+        self.assertEqual(calls, [(i, j) for i in range(3) for j in range(i + 1)])
+        self.assertEqual(progress, [("mixed_operator_derivatives", count, 6) for count in (1, 3, 6)])
+
+        calls.clear()
+        progress.clear()
+        checked, asymmetry = _mixed_operator_matrix(
+            3, evaluate, check_mixed_symmetry=True, progress=collect_progress,
+        )
+        self.assertEqual(calls, [(i, j) for i in range(3) for j in range(3)])
+        self.assertEqual(progress, [("mixed_operator_derivatives", count, 9) for count in (3, 6, 9)])
+        self.assertEqual(asymmetry, 2e-9)
+        np.testing.assert_array_equal(default, checked)
+        np.testing.assert_array_equal(checked, [[0.1, 0, 0.3], [0, 0.4, 0.5], [0.3, 0.5, 0.6]])
+
+    def test_rejects_mixed_term_errors_hidden_by_mirroring(self):
+        from pyscf_esd.molecular_tda_hessian import _mixed_operator_matrix
+
+        for error, expected in [(3e-8, r"3e-08.*before mirroring.*\(0, 1\)"), (np.nan, "non-finite")]:
+            with self.subTest(error=error):
+                def evaluate(i, j):
+                    return error if (i, j) == (0, 1) else 0.0
+
+                default, _ = _mixed_operator_matrix(2, evaluate, check_mixed_symmetry=False, progress=None)
+                np.testing.assert_array_equal(default, 0)
+                with self.assertRaisesRegex(ValueError, expected):
+                    _mixed_operator_matrix(2, evaluate, check_mixed_symmetry=True, progress=None)
+
+
 class MolecularTDAResponseRefinementTests(unittest.TestCase):
     def test_vacuum_has_zero_fixed_density_solvent_terms(self):
         from pyscf_esd.molecular_tda_hessian import _MolecularTDAOperator
@@ -86,15 +132,12 @@ class MolecularTDAResponseRefinementTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("gpu4pyscf"), "GPU4PySCF is required")
 class MolecularTDAHessianTests(unittest.TestCase):
-    def test_water_curvature_and_gradient(self):
+    def _water_reference(self, *, cpcm):
         import cupy as cp
         from gpu4pyscf import dft
-        from pyscf import gto, lib
+        from pyscf import gto
 
-        from pyscf_esd.molecular_tda_hessian import analytic_molecular_tda_hessian
         from pyscf_esd.tda_xc_curvature import require_semilocal_xc_fourth
-        from pyscf_esd.tda_xc_grid import moving_xc_grid_correction
-        from pyscf_esd.tda_xc_operator import MovingXCOperator
 
         try:
             usable_gpu = cp.cuda.runtime.getDeviceCount() > 0
@@ -108,20 +151,52 @@ class MolecularTDAHessianTests(unittest.TestCase):
             self.skipTest(str(error))
 
         mol = gto.M(atom="O 0 0 0; H .75 .02 .51; H -.66 -.13 .58", basis="sto-3g", verbose=0)
-        mf = dft.RKS(mol, xc="PBE0").density_fit().PCM()
+        mf = dft.RKS(mol, xc="PBE0").density_fit()
+        if cpcm:
+            mf = mf.PCM()
+            mf.with_solvent.method = "C-PCM"
+            mf.with_solvent.eps = 2.023
+            mf.with_solvent.lebedev_order = 29
         mf.grids.level = 1
         mf.small_rho_cutoff = 0
         mf.cphf_grids = mf.grids
         mf.conv_tol, mf.conv_tol_grad, mf.conv_tol_cpscf = 1e-13, 1e-10, 1e-10
-        mf.with_solvent.method = "C-PCM"
-        mf.with_solvent.eps = 2.023
-        mf.with_solvent.lebedev_order = 29
         mf.kernel()
         self.assertTrue(mf.converged)
-        td = mf.TDA(equilibrium_solvation=True)
+        td = mf.TDA(equilibrium_solvation=True) if cpcm else mf.TDA()
         td.conv_tol, td.nstates = 5e-10, 3
         nocc = mol.nelectron // 2
         td.kernel(x0=cp.eye(nocc * (mol.nao - nocc)))
+        return td
+
+    def test_water_vacuum_curvature(self):
+        from pyscf_esd.molecular_tda_hessian import analytic_molecular_tda_hessian
+
+        td = self._water_reference(cpcm=False)
+        events = []
+        result = analytic_molecular_tda_hessian(td, 0, progress=lambda *stage: events.append(stage))
+        self.assertEqual(events[:2], [("ground_hessian", 1, 1), ("fixed_density_df", 1, 1)])
+        self.assertEqual(events[-1], ("mixed_operator_derivatives", 45, 45))
+        self.assertEqual(result.excitation_gradient.shape, (3, 3))
+        self.assertTrue(np.isfinite(result.excitation_gradient).all())
+        self.assertEqual(result.hessian.shape, (3, 3, 3, 3))
+        self.assertTrue(np.isfinite(result.hessian).all())
+        np.testing.assert_allclose(result.hessian.sum(axis=0), 0, atol=3e-7, rtol=0)
+        np.testing.assert_allclose(result.hessian, result.hessian.transpose(1, 0, 3, 2), atol=1e-11, rtol=0)
+        self.assertLess(result.orbital_adjoint_residual, 1e-8)
+        self.assertLess(result.tda_response_residual, 1e-8)
+
+    def test_water_curvature_and_gradient(self):
+        import cupy as cp
+        from pyscf import lib
+
+        from pyscf_esd.molecular_tda_hessian import analytic_molecular_tda_hessian
+        from pyscf_esd.tda_xc_grid import moving_xc_grid_correction
+        from pyscf_esd.tda_xc_operator import MovingXCOperator
+
+        td = self._water_reference(cpcm=True)
+        mf = td._scf
+        mol = mf.mol
         events = []
         result = analytic_molecular_tda_hessian(td, 0, progress=lambda *stage: events.append(stage))
         self.assertEqual(events[:3], [("ground_hessian", 1, 1), ("fixed_density_solvent", 1, 1),

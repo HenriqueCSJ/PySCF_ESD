@@ -75,6 +75,8 @@ class AdiabaticHessianParameters:
         *,
         transition_dipole_au: ArrayLike,
         dipole_derivatives_au: ArrayLike | None = None,
+        emission_transition_dipole_au: ArrayLike | None = None,
+        emission_dipole_derivatives_au: ArrayLike | None = None,
         initial_max_quanta: int = 0,
         final_max_quanta: int = 5,
         temperature_kelvin: float = 0.0,
@@ -88,8 +90,26 @@ class AdiabaticHessianParameters:
         and one electronic phase. Use the returned S0 mode signs and order
         for the derivative rows dμ/dQ0. The same input expansion serves
         both processes. Emission uses the inverse affine relation and
-        evaluates that expansion at the modeled S1 origin.
+        evaluates that expansion at the modeled S1 origin. An optional
+        independent emission expansion uses the S1 origin and signed S1 modes
+        in the same aligned Cartesian frame.
         """
+        return harmonic_spectrum(
+            **self._direction_inputs(
+                process=process, transition_dipole_au=transition_dipole_au,
+                dipole_derivatives_au=dipole_derivatives_au,
+                emission_transition_dipole_au=emission_transition_dipole_au,
+                emission_dipole_derivatives_au=emission_dipole_derivatives_au,
+            ),
+            initial_max_quanta=initial_max_quanta, final_max_quanta=final_max_quanta,
+            temperature_kelvin=temperature_kelvin, max_overlaps=max_overlaps,
+        )
+
+    def _direction_inputs(
+        self, *, process, transition_dipole_au, dipole_derivatives_au=None,
+        emission_transition_dipole_au=None, emission_dipole_derivatives_au=None,
+    ):
+        """Orient the same affine model for a stick or all-quanta calculation."""
         dipole = _as_real_array(transition_dipole_au, (3,), "transition dipole")
         derivatives = None
         if dipole_derivatives_au is not None:
@@ -97,6 +117,8 @@ class AdiabaticHessianParameters:
                 dipole_derivatives_au, (self.ground_frequencies_hartree.size, 3),
                 "ground normal-mode dipole derivatives",
             )
+        if emission_dipole_derivatives_au is not None and emission_transition_dipole_au is None:
+            raise ValueError("emission dipole derivatives require an emission transition dipole")
 
         initial = self.ground_frequencies_hartree
         final = self.excited_frequencies_hartree
@@ -108,17 +130,22 @@ class AdiabaticHessianParameters:
             gap = -gap
             rotation = self.rotation.T
             shift = -(rotation @ self.shift_au)
-            if derivatives is not None:
+            if emission_transition_dipole_au is not None:
+                dipole = _as_real_array(emission_transition_dipole_au, (3,), "emission transition dipole")
+                derivatives = None if emission_dipole_derivatives_au is None else _as_real_array(
+                    emission_dipole_derivatives_au, (initial.size, 3), "excited normal-mode dipole derivatives",
+                )
+            elif derivatives is not None:
                 # Evaluating Q0 = J.T @ Q1 - J.T @ K at Q1=0 shifts the
                 # constant term. The derivative rows transform with J.
                 dipole = dipole + shift @ derivatives
                 derivatives = self.rotation @ derivatives
 
-        return harmonic_spectrum(
-            initial, final, gap_00_hartree=gap, rotation=rotation, shift_au=shift,
+        return dict(
+            initial_frequencies_hartree=initial, final_frequencies_hartree=final,
+            gap_00_hartree=gap, rotation=rotation, shift_au=shift,
             transition_dipole_au=dipole, dipole_derivatives_au=derivatives,
-            initial_max_quanta=initial_max_quanta, final_max_quanta=final_max_quanta,
-            temperature_kelvin=temperature_kelvin, process=process, max_overlaps=max_overlaps,
+            process=process,
         )
 
 

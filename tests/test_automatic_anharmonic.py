@@ -13,11 +13,11 @@ from pyscf_esd.pyscf_adapter import AdiabaticHessianParameters
 
 def _surfaces(omega0, omega1, ground, excited, *, displacement=0.0):
     modes = len(omega0)
-    ground_coordinates = np.zeros((2, 3))
+    atoms = max(2, (modes + 2) // 3)
+    ground_coordinates = np.zeros((atoms, 3))
     excited_coordinates = ground_coordinates.copy()
-    excited_coordinates[0, :modes] = displacement
-    cartesian_modes = np.zeros((modes, 2, 3))
-    cartesian_modes[:, 0] = np.eye(3)[:modes]
+    excited_coordinates.flat[:modes] = displacement
+    cartesian_modes = np.eye(modes, atoms * 3).reshape(modes, atoms, 3)
     dipole = np.array([0.3, 0.4, 0.5])
     derivatives = np.tile([0.003, -0.001, 0.0001], (modes, 1))
     model = AdiabaticHessianParameters(
@@ -25,7 +25,7 @@ def _surfaces(omega0, omega1, ground, excited, *, displacement=0.0):
         excited_frequencies_hartree=omega1,
         gap_00_hartree=0.08 + (omega1 - omega0).sum() / 2,
         rotation=np.eye(modes),
-        shift_au=-excited_coordinates[0, :modes],
+        shift_au=-excited_coordinates.ravel()[:modes],
         ground_cartesian_mode_derivatives_au=cartesian_modes,
         excited_cartesian_mode_derivatives_au=cartesian_modes,
         excited_alignment_rotation=np.eye(3),
@@ -37,8 +37,8 @@ def _surfaces(omega0, omega1, ground, excited, *, displacement=0.0):
     )
 
     def evaluate(coordinates):
-        q = coordinates[0, :modes]
-        dp = excited_coordinates[0, :modes]
+        q = coordinates.ravel()[:modes]
+        dp = excited_coordinates.ravel()[:modes]
         return (
             -1.0 + ground(np.sqrt(omega0) * q),
             -0.92 + excited(np.sqrt(omega1) * (q - dp)),
@@ -54,6 +54,49 @@ def _surfaces(omega0, omega1, ground, excited, *, displacement=0.0):
 
 
 class AutomaticAnharmonicTests(unittest.TestCase):
+    def test_minimum_vci_basis_cost_is_separate_from_surface_eligibility(self):
+        omega = np.full(17, .008)
+
+        def harmonic(x):
+            return .5 * omega @ x**2
+
+        cases = (
+            (4, True, "1,140 states, exceeding the 1,100-state cap"),
+            (6, False, "held-out local potential check"),
+        )
+        for power, eligible, reason in cases:
+            with self.subTest(power=power):
+                def corrected(x):
+                    return harmonic(x) + 1e-5 * x[0]**power
+
+                electronic = _surfaces(omega, omega, corrected, harmonic)
+                evaluate = electronic.evaluate
+                events = []
+
+                def sample(coordinates):
+                    events.append("sample")
+                    return evaluate(coordinates)
+
+                electronic.evaluate = sample
+                prepared = prepare_anharmonic(electronic, progress=events.append)
+                messages = [event for event in events if event != "sample"]
+                self.assertEqual(messages, ["A local correction requires at least 1,140 padded VCI states "
+                                            "with a cap of 1,100 states"])
+                self.assertEqual(events.index(messages[0]), 8)
+                if eligible:
+                    self.assertGreater(prepared.diagnostics["energy_evaluations"], 8)
+                self.assertEqual(prepared.diagnostics["status"], "unsupported")
+                self.assertEqual(prepared.diagnostics["vci_basis"], {
+                    "mode_count": 17, "minimum_padding_quanta": 3, "minimum_states": 1140,
+                    "cap_states": 1100, "within_cap": False, "surface_eligible": eligible,
+                })
+                with self.assertRaisesRegex(AnharmonicUnavailableError, reason):
+                    prepared.spectrum()
+
+        harmonic_preparation = prepare_anharmonic(_surfaces(omega, omega, harmonic, harmonic))
+        self.assertEqual(harmonic_preparation.diagnostics["status"], "harmonic_screened")
+        self.assertNotIn("vci_basis", harmonic_preparation.diagnostics)
+
     def test_harmonic_rank_tail_counts_all_omitted_states(self):
         from pyscf_esd.automatic_anharmonic import _harmonic_log_rank_tail
 
@@ -221,6 +264,10 @@ class AutomaticAnharmonicTests(unittest.TestCase):
 
         prepared = prepare_anharmonic(_surfaces(omega, omega, harmonic, coupled))
         self.assertEqual(prepared.diagnostics["status"], "corrected")
+        self.assertEqual(prepared.diagnostics["vci_basis"], {
+            "mode_count": 3, "minimum_padding_quanta": 3, "minimum_states": 20,
+            "cap_states": 1100, "within_cap": True, "surface_eligible": True,
+        })
         report = prepared.diagnostics["surfaces"]["excited"]
         np.testing.assert_allclose(
             report["pair_probes"][0]["coefficients_hartree"], [0, 0, 0.000026, 0, -0.000026], atol=1e-15,

@@ -2,18 +2,24 @@
 
 from dataclasses import asdict, dataclass, replace
 import json
+from os import link
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .cpu import (
-    ElectronicConvergenceError, ElectronicPoint, Settings, build_molecule, require_stable_reference, solve_point,
+    ElectronicConvergenceError, ElectronicPoint, Settings, _solve_tda, build_molecule,
+    require_stable_reference, solve_point,
 )
 from .harmonic import HarmonicSpectrum, harmonic_spectrum
 from .pyscf_adapter import VerticalGradientParameters, _validated_masses, vertical_gradient
 from .state_tracking import StateMatch, StateTrackingError, orbital_overlap_blocks, track_state
+
+if TYPE_CHECKING:
+    from .electronic_workflow import _GroundPoint
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,8 @@ class CpuVibronicResult:
     normal_dipole_derivatives_au: NDArray[np.float64] | None
     displacements: tuple[Displacement, ...]
     ground_hessian_hartree_per_bohr2: NDArray[np.float64] | None = None
+    masses_amu: NDArray[np.float64] | None = None
+    ground_optimization: dict | None = None
 
     def spectrum(
         self, *, initial_max_quanta: int = 0, final_max_quanta: int = 5,
@@ -81,12 +89,15 @@ class CpuVibronicResult:
         )
 
 
-def _write_checkpoint(path: Path, **fields) -> None:
+def _write_checkpoint(path: Path, *, replace_existing: bool = True, **fields) -> None:
     with NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as handle:
         temporary_path = Path(handle.name)
     try:
         np.savez_compressed(temporary_path, **fields)
-        temporary_path.replace(path)
+        if replace_existing:
+            temporary_path.replace(path)
+        else:
+            link(temporary_path, path)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -135,24 +146,34 @@ def _prepare_vg_center(
     minimum_gap_hartree: float, ground_hessian_symmetry_tolerance: float,
     ground_hessian: NDArray[np.float64] | None = None,
     masses_amu: ArrayLike | None = None,
+    prepared_ground: "_GroundPoint | None" = None,
 ) -> CpuVibronicResult:
     """Apply the same central-state checks and construct VG on either device."""
-    require_stable_reference(*center.reference_stability(), "Vertical-gradient center reference")
+    if prepared_ground is None:
+        require_stable_reference(*center.reference_stability(), "Vertical-gradient center reference")
+    elif prepared_ground.mean_field is not center._mean_field:
+        raise ElectronicConvergenceError("The optimized ground reference and the VG center differ.")
     target_index = int(target_index)
     differences = np.abs(center.excitation_energies_hartree - center.excitation_energies_hartree[target_index])
     differences[target_index] = np.inf
     if differences.min() <= minimum_gap_hartree:
         raise StateTrackingError("the reference target is too close to another root")
-    ground_gradient = center.ground_gradient()
+    ground_gradient = center.ground_gradient() if prepared_ground is None else prepared_ground.gradient
     if np.max(np.abs(ground_gradient)) > stationary_tolerance:
         raise ValueError("the supplied ground-state geometry is not stationary at the requested tolerance")
     excited_gradient = center.excited_gradient(target_index)
-    hessian = center.ground_hessian() if ground_hessian is None else ground_hessian
-    hessian_transpose = hessian.transpose(1, 0, 3, 2)
-    asymmetry = float(np.max(np.abs(hessian - hessian_transpose)))
+    if prepared_ground is None:
+        hessian = center.ground_hessian() if ground_hessian is None else ground_hessian
+        hessian_transpose = hessian.transpose(1, 0, 3, 2)
+        asymmetry = float(np.max(np.abs(hessian - hessian_transpose)))
+        symmetric_hessian = (hessian + hessian_transpose) * 0.5
+    else:
+        if ground_hessian is None or prepared_ground.hessian_asymmetry is None:
+            raise ElectronicConvergenceError("The optimized ground point has no qualified Hessian.")
+        asymmetry = prepared_ground.hessian_asymmetry
+        symmetric_hessian = ground_hessian
     if asymmetry > ground_hessian_symmetry_tolerance:
         raise ValueError(f"ground Hessian asymmetry {asymmetry:.3g} Hartree/bohr² exceeds tolerance")
-    symmetric_hessian = (hessian + hessian_transpose) * 0.5
     model = vertical_gradient(
         center.mol, symmetric_hessian, excited_gradient, masses_amu=masses_amu,
         vertical_excitation_hartree=center.excitation_energies_hartree[target_index],
@@ -170,7 +191,31 @@ def _prepare_vg_center(
         normal_dipole_derivatives_au=None,
         displacements=(),
         ground_hessian_hartree_per_bohr2=symmetric_hessian,
+        masses_amu=masses_amu,
     )
+
+
+def prepare_cpu_vg(
+    symbols, coordinates, settings, *, target_index, masses_amu=None, optimizer="auto",
+    optimization_checkpoint=None, resume_optimization=False,
+):
+    """Optimize S0, then solve the VG target on that same qualified reference."""
+    from .electronic_workflow import _ElectronicSession, _prepare_ground, _ROOT_GAP, _STATIONARY_TOLERANCE
+
+    session = _ElectronicSession(symbols, coordinates, settings, masses_amu=masses_amu)
+    session.configure_optimization(optimizer, optimization_checkpoint, resume_optimization, "isolated", target_index)
+    minima, diagnostics = _prepare_ground(session)
+    ground, hessian = minima[0]
+    center = _solve_tda(
+        ground.seed.mol, settings, ground.mean_field, ground.scf_residual, ground.scf_attempts,
+        vg_target_index=target_index,
+    )
+    result = _prepare_vg_center(
+        center, target_index, stationary_tolerance=_STATIONARY_TOLERANCE, minimum_gap_hartree=_ROOT_GAP,
+        ground_hessian_symmetry_tolerance=1e-5, ground_hessian=hessian, masses_amu=session.masses,
+        prepared_ground=ground,
+    )
+    return ground.coordinates, replace(result, ground_optimization=diagnostics)
 
 
 def run_cpu_vibronic(

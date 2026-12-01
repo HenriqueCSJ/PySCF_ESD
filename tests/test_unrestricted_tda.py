@@ -1,6 +1,7 @@
 """Prepared UKS/TDA electronic observables without SCF or TDA solves."""
 
 from contextlib import nullcontext
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -68,6 +69,17 @@ class UnrestrictedTDAVerticalTests(unittest.TestCase):
         np.testing.assert_allclose(result.oscillator_strength, [0.018, 0])
         expected_a = 4 / 3 * (7.2973525643e-3)**3 * 0.3**3 * 0.09 / 2.4188843265864e-17
         np.testing.assert_allclose(result.einstein_a_s_inverse, [expected_a, 0])
+        report = json.loads(json.dumps(result.physical_properties, allow_nan=False))
+        bright, dark = report["lines"]
+        self.assertEqual([bright["native_root_index"], dark["native_root_index"]], [2, 0])
+        self.assertEqual(bright["transition_dipole_au"], [-0.1, 0.2, 0.2])
+        np.testing.assert_allclose(bright["photon_energy"]["ev"], 8.1634158737943)
+        np.testing.assert_allclose(bright["reverse_vacuum_einstein_a_s_inverse"], expected_a)
+        self.assertEqual(dark["reverse_line_vacuum_radiant_power_w_per_excited_molecule"], 0.)
+        self.assertIsNone(bright["root_spin_squared"])
+        np.testing.assert_allclose(report["selected_oscillator_strength_sum"], .018)
+        np.testing.assert_allclose(report["cartesian_dipole_strength"]["signal_fraction_xyz"], [1/9, 4/9, 4/9])
+        self.assertNotIn("vacuum_radiative_lifetime_s", report)
         self.assertFalse(result.transition_dipole_au.flags.writeable)
         td.transition_dipole.assert_called_once_with(xy=[td.xy[2], td.xy[0]])
         td._scf.kernel.assert_not_called()

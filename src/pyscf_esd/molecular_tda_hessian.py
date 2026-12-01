@@ -34,6 +34,7 @@ class MolecularTDAHessian:
     root_residual: float
     root_separation_hartree: float
     tda_response_residual: float
+    mixed_operator_asymmetry: float | None = None  # Eh / bohr², when both orders were evaluated
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,39 @@ def _solve_symmetric_tda_response(
     return response
 
 
+def _mixed_operator_matrix(ncart, evaluate, *, check_mixed_symmetry, progress):
+    second = np.empty((ncart, ncart))
+    total = ncart**2 if check_mixed_symmetry else ncart * (ncart + 1) // 2
+    completed = 0
+    for i in range(ncart):
+        count = ncart if check_mixed_symmetry else i + 1
+        for j in range(count):
+            second[i, j] = evaluate(i, j)
+        if not check_mixed_symmetry:
+            second[:i, i] = second[i, :i]
+        completed += count
+        if progress is not None:
+            progress("mixed_operator_derivatives", completed, total)
+
+    if not check_mixed_symmetry:
+        return second, None
+    if not np.isfinite(second).all():
+        raise ValueError("the ordered mixed TDA operator derivatives contain non-finite values")
+    difference = np.abs(second - second.T)
+    i, j = np.unravel_index(np.argmax(difference), second.shape)
+    asymmetry = float(difference[i, j])
+    if asymmetry > _HESSIAN_SYMMETRY_TOLERANCE:
+        raise ValueError(
+            f"mixed TDA operator derivative asymmetry {asymmetry:.3g} exceeds "
+            f"{_HESSIAN_SYMMETRY_TOLERANCE:.3g} Eh/bohr² before mirroring "
+            f"at zero-based Cartesian indices ({i}, {j})"
+        )
+    # Preserve the lower-triangle values used by the standard assembly.
+    lower_rows, lower_columns = np.tril_indices(ncart, k=-1)
+    second[lower_columns, lower_rows] = second[lower_rows, lower_columns]
+    return second, asymmetry
+
+
 class _MolecularTDAOperator:
     def __init__(self, td, q, *, cphf_tolerance, max_cycle):
         import cupy as cp
@@ -118,7 +152,8 @@ class _MolecularTDAOperator:
 
         self.transition_kernel = transition_kernel
         self.ground = cp.asnumpy(mf.make_rdm1())
-        fock = cp.asnumpy(mf.get_fock(dm_or_wfn=mf.make_rdm1()))
+        # Vacuum and PCM use different names for the fourth (density) argument.
+        fock = cp.asnumpy(mf.get_fock(None, None, None, mf.make_rdm1()))
         self.orbitals = OrbitalResponse(cp.asnumpy(mf.mo_coeff), q.shape[0], fock, ground_kernel,
                                         atol=cphf_tolerance, max_cycle=max_cycle)
         self.transition = tda_transition_density(self.orbitals.coefficients, q)
@@ -216,7 +251,7 @@ class _MolecularTDAOperator:
 
 def analytic_molecular_tda_hessian(
     td, root_index, *, cphf_tolerance=1e-10, response_tolerance=1e-8,
-    root_gap_tolerance=1e-5, max_cycle=150, progress=None,
+    root_gap_tolerance=1e-5, max_cycle=150, progress=None, check_mixed_symmetry=False,
 ) -> MolecularTDAHessian:
     """Differentiate a solved GPU4PySCF restricted equilibrium LR-TDA root.
 
@@ -225,6 +260,10 @@ def analytic_molecular_tda_hessian(
     C-PCM cavity.
     First and mixed nuclear derivatives are evaluated at the supplied geometry.
     The Cartesian response and one adjoint account for orbital relaxation.
+    With ``check_mixed_symmetry=True``, evaluate each ordered mixed TDA
+    operator derivative and report its maximum transpose discrepancy in
+    ``mixed_operator_asymmetry``. Reject discrepancies above 1e-8 Eh/bohr²
+    before mirroring the lower triangle for Hessian assembly.
     """
     import cupy as cp
     from pyscf import lib
@@ -336,13 +375,13 @@ def analytic_molecular_tda_hessian(
             response_rtol=response_tolerance, maxiter=max_cycle, operator_batch=apply_batch,
             lowest_root=root_index == 0, response_batch_size=5, progress=progress,
         )
-        second = np.empty((ncart, ncart))
-        for i, left in enumerate(first):
-            for j in range(i + 1):
-                second[i, j] = second[j, i] = model.mixed(left, first[j], kernel_derivatives[i], kernel_derivatives[j],
-                                                         potentials[i], potentials[j])
-            if progress is not None:
-                progress("mixed_operator_derivatives", (i + 1) * (i + 2) // 2, ncart * (ncart + 1) // 2)
+        def mixed(i, j):
+            return model.mixed(first[i], first[j], kernel_derivatives[i], kernel_derivatives[j],
+                               potentials[i], potentials[j])
+
+        second, mixed_asymmetry = _mixed_operator_matrix(
+            ncart, mixed, check_mixed_symmetry=check_mixed_symmetry, progress=progress,
+        )
         hessian = assemble_tda_hessian(
             ground, second + fixed_hessian, response, symmetry_tolerance=_HESSIAN_SYMMETRY_TOLERANCE,
         )
@@ -352,5 +391,5 @@ def analytic_molecular_tda_hessian(
         hessian.reshape(natm, 3, natm, 3).transpose(0, 2, 1, 3),
         response.excitation_gradient.reshape(natm, 3), omega,
         max(point.orbitals.residual_norm for point in first), model.adjoint_residual,
-        response.root_residual, response.separation_hartree, response.max_response_residual,
+        response.root_residual, response.separation_hartree, response.max_response_residual, mixed_asymmetry,
     )

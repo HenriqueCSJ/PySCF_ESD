@@ -12,7 +12,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .cpu import ElectronicConvergenceError, _checked_array, _readonly
-from .spectral_properties import spectral_line_properties
+from .spectral_properties import (
+    _HARTREE_TO_JOULE, _cartesian_dipole_strength, _finite, _photon_energy_units, spectral_line_properties,
+)
 from .unrestricted import _to_host
 
 
@@ -42,6 +44,43 @@ class UnrestrictedTDAVerticalSpectrum:
     reference_spin_squared: float
     backend: _Backend
     root_spin_squared: _FloatArray | None = None
+
+    @property
+    def physical_properties(self) -> dict:
+        """Report selected spin-conserving vertical lines in their native root order."""
+        lines = []
+        for i, root in enumerate(self.root_indices):
+            energy = float(self.photon_energy_hartree[i])
+            rate = float(self.einstein_a_s_inverse[i])
+            lines.append({
+                "native_root_index": root,
+                "photon_energy": _photon_energy_units(energy),
+                "transition_dipole_au": self.transition_dipole_au[i].tolist(),
+                "dipole_strength_au2": float(self.dipole_strength_au2[i]),
+                "oscillator_strength": float(self.oscillator_strength[i]),
+                "reverse_vacuum_einstein_a_s_inverse": rate,
+                "reverse_line_vacuum_radiant_power_w_per_excited_molecule": _finite(
+                    rate * (energy * _HARTREE_TO_JOULE)
+                ),
+                "root_spin_squared": None if self.root_spin_squared is None else float(self.root_spin_squared[i]),
+            })
+        total_strength = _finite(sum(line["oscillator_strength"] for line in lines))
+        return {
+            "model_used": "unrestricted_tda_vertical",
+            "backend": self.backend,
+            "line_scope": "Zero-based native roots in the fixed spin-projection space. Oscillator "
+                          "strengths start from the common UKS reference. Each Einstein A and power "
+                          "describe the reverse transition from that root to the reference.",
+            "reference_energy_hartree": self.reference_energy_hartree,
+            "reference_ms": self.reference_ms,
+            "reference_spin_squared": self.reference_spin_squared,
+            "selected_oscillator_strength_sum": total_strength,
+            "cartesian_dipole_strength": _cartesian_dipole_strength(
+                self.transition_dipole_au, self.dipole_strength_au2, np.ones(len(lines)),
+                self.oscillator_strength, total_strength,
+            ),
+            "lines": lines,
+        }
 
 
 @dataclass(frozen=True)

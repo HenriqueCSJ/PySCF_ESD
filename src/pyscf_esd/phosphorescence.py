@@ -8,8 +8,12 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .harmonic import HarmonicSpectrum, _KB_HARTREE_PER_K, _real_array, harmonic_spectrum
+from .harmonic_moments import HarmonicPhotonMoment, photon_moment_report
 from .pyscf_adapter import AdiabaticHessianParameters
-from .spectral_properties import _EINSTEIN_A_FACTOR, _lifetime_s, summarize_spectral_properties
+from .spectral_properties import (
+    _EINSTEIN_A_FACTOR, _HARTREE_TO_JOULE, _cartesian_dipole_strength, _energy_units, _finite, _lifetime_s,
+    _photon_energy_units, summarize_spectral_properties,
+)
 from .vibronic_properties import condon_ht_properties
 from .workflow import DEFAULT_MAX_QUANTA, WorkflowIncomplete, _adaptive_spectrum, _validate_spectral_options
 
@@ -41,6 +45,70 @@ class PhosphorescenceResult:
     vacuum_radiative_rate_s_inverse: float | None
     vacuum_radiative_lifetime_s: float | None
     degeneracy_tolerance_hartree: float = 1e-10
+    native_triplet_root_index: int | None = None
+    retained_singlet_root_indices: tuple[int, ...] | None = None
+    retained_triplet_root_indices: tuple[int, ...] | None = None
+
+    @property
+    def physical_properties(self) -> dict:
+        """Return JSON-ready observables of the selected electronic triplet at one geometry."""
+        sublevels = []
+        for i, (energy, dipole, strength, rate) in enumerate(zip(
+            self.photon_energy_hartree, self.transition_dipole_au,
+            self.dipole_strength_au2, self.sublevel_vacuum_rates_s_inverse, strict=True,
+        )):
+            energy, strength, rate = float(energy), float(strength), float(rate)
+            power = _finite(rate * (energy * _HARTREE_TO_JOULE))
+            population = None if self.sublevel_populations is None else float(self.sublevel_populations[i])
+            sublevels.append({
+                "sublevel_index": i,
+                "mixed_state_index": int(self.triplet_state_indices[i]),
+                "triplet_character": float(self.triplet_character[i]),
+                "rate_resolved": bool(self.sublevel_rates_resolved[i]),
+                "photon_energy": _photon_energy_units(energy),
+                "splitting_from_lowest_sublevel": _energy_units(float(self.sublevel_splittings_hartree[i])),
+                "transition_dipole_au": {"real": dipole.real.tolist(), "imaginary": dipole.imag.tolist()},
+                "dipole_strength_au2": strength,
+                "absorption_oscillator_strength_from_ground": _finite((2 / 3) * energy * strength),
+                "vacuum_radiative_rate_s_inverse": rate,
+                "vacuum_radiative_lifetime_s": self.sublevel_radiative_lifetimes_s[i],
+                "vacuum_radiant_power_w_per_excited_molecule": power,
+                "sublevel_population": population,
+                "population_weighted_vacuum_rate_s_inverse": None if population is None else population * rate,
+                "population_weighted_vacuum_radiant_power_w": None if population is None else population * power,
+            })
+        total_power = None
+        if self.sublevel_populations is not None:
+            total_power = _finite(sum(s["population_weighted_vacuum_radiant_power_w"] for s in sublevels))
+        report = {
+            "model_used": "electronic_phosphorescence",
+            "temperature_kelvin": self.temperature_kelvin,
+            "line_scope": "Vertical electric-dipole transitions between the selected spin-mixed triplet "
+                          "sublevels and the mixed ground state in the supplied Cartesian frame.",
+            "sublevel_interpretation": "Sublevel indices and mixed-state indices start at zero. "
+                                       "Individual moments and rates in an unresolved degenerate subspace "
+                                       "depend on the chosen eigenvectors. Equal-population sums are invariant.",
+            "ground_character": self.ground_character,
+            "triplet_subspace_minimum_overlap_squared": self.triplet_subspace_minimum_overlap_squared,
+            "degeneracy_tolerance_hartree": self.degeneracy_tolerance_hartree,
+            "mixed_energies_from_ground_hartree": self.mixed_energies_from_ground_hartree.tolist(),
+            "sublevels": sublevels,
+            "vacuum_radiative_rate_s_inverse": self.vacuum_radiative_rate_s_inverse,
+            "vacuum_radiative_lifetime_s": self.vacuum_radiative_lifetime_s,
+            "vacuum_radiant_power_w_per_excited_molecule": total_power,
+        }
+        if self.sublevel_populations is not None:
+            report["cartesian_dipole_strength"] = _cartesian_dipole_strength(
+                self.transition_dipole_au, self.dipole_strength_au2, self.sublevel_populations,
+                self.sublevel_populations * self.sublevel_vacuum_rates_s_inverse, self.vacuum_radiative_rate_s_inverse,
+            )
+        if self.native_triplet_root_index is not None:
+            report["native_triplet_root_index"] = self.native_triplet_root_index
+        if self.retained_singlet_root_indices is not None:
+            report["retained_singlet_root_indices"] = [int(i) for i in self.retained_singlet_root_indices]
+        if self.retained_triplet_root_indices is not None:
+            report["retained_triplet_root_indices"] = [int(i) for i in self.retained_triplet_root_indices]
+        return report
 
 
 def _hermitian(array: ArrayLike, shape: tuple[int, ...], name: str) -> NDArray[np.complex128]:
@@ -73,7 +141,7 @@ def spin_orbit_phosphorescence(
     temperature_kelvin: float | None = None,
     degeneracy_tolerance_hartree: float = 1e-10,
 ) -> PhosphorescenceResult:
-    """Mix a singlet/triplet basis and evaluate electric-dipole T₁ → S₀ rates.
+    """Mix a singlet/triplet basis and evaluate electric-dipole Tₙ → S₀ rates.
 
     Supply spin-free energies on one zero, a Hermitian spin-dependent
     Hamiltonian contribution (Hartree), and Cartesian length-gauge dipole
@@ -222,12 +290,14 @@ class VibronicPhosphorescenceResult:
     sublevel_spectra: tuple[HarmonicSpectrum, ...]
     basis_attempts: tuple[list[dict], ...]
     target_coverage: float | None = None
+    native_triplet_root_index: int | None = None
 
     @property
     def physical_properties(self) -> dict:
-        """Report intrinsic sublevel results and the population-weighted rate."""
+        """Report sublevel spectra and positive-photon moments of the thermal ensemble."""
         sublevels = []
         total_rate = 0.0
+        total_power = 0.0
         for index, (population, origin, resolved, spectrum) in enumerate(zip(
             self.sublevel_populations, self.sublevel_00_hartree, self.sublevel_rates_resolved,
             self.sublevel_spectra, strict=True,
@@ -238,22 +308,63 @@ class VibronicPhosphorescenceResult:
                 target_coverage=self.target_coverage,
             )["spectra"]["emission"]
             channel_rate = float(population) * summary["vacuum_radiative_rate_s_inverse"]
+            channel_power = float(population) * summary["vacuum_radiant_power_w_per_excited_molecule"]
             total_rate += channel_rate
+            total_power += channel_power
             summary.update(
                 sublevel_index=index, sublevel_population=float(population), origin_00_hartree=float(origin),
+                origin_00=_photon_energy_units(float(origin)),
                 rate_resolved=bool(resolved), population_weighted_vacuum_rate_s_inverse=channel_rate,
+                population_weighted_vacuum_radiant_power_w=channel_power,
             )
+            if index < len(self.basis_attempts) and self.basis_attempts[index]:
+                selected = self.basis_attempts[index][-1]
+                summary["retained_basis"] = {
+                    "initial_max_quanta": selected["initial_max_quanta"],
+                    "final_max_quanta": selected["final_max_quanta"],
+                }
             decomposition = condon_ht_properties(spectrum, "emission")
             if decomposition is not None:
                 summary["condon_herzberg_teller"] = decomposition
             sublevels.append(summary)
-        return {
+        # Moment bounds add with the spin populations, just like the retained
+        # vibrational moments. An unassessed populated channel leaves the
+        # corresponding ensemble moment unassessed.
+        populated = [(float(p), s.positive_photon_moments or {})
+                     for p, s in zip(self.sublevel_populations, self.sublevel_spectra, strict=True) if p > 0]
+        ensemble_moments = {}
+        for order in (3, 4):
+            if populated and all(order in moments for _, moments in populated):
+                ensemble_moments[order] = HarmonicPhotonMoment(
+                    retained=_finite(sum(p * moments[order].retained for p, moments in populated)),
+                    omitted_initial_upper_bound=_finite(sum(
+                        p * moments[order].omitted_initial_upper_bound for p, moments in populated)),
+                    omitted_final_upper_bound=_finite(sum(
+                        p * moments[order].omitted_final_upper_bound for p, moments in populated)),
+                )
+        report = {
             "model_used": "prepared_phosphorescence_ah",
             "temperature_kelvin": self.temperature_kelvin,
+            "line_scope": "Retained positive-energy vibronic emission lines. "
+                          "Ensemble rates, powers and moment bounds include the Boltzmann "
+                          "populations of both the triplet spin sublevels and their vibrational levels.",
+            "target_coverage": self.target_coverage,
             "sublevels": sublevels,
-            "vacuum_radiative_rate_s_inverse": total_rate,
+            "positive_photon_moments": photon_moment_report(ensemble_moments, "emission", self.target_coverage),
+            "vacuum_radiative_rate_s_inverse": _finite(total_rate),
             "vacuum_radiative_lifetime_s": _lifetime_s(total_rate),
+            "vacuum_radiant_power_w_per_excited_molecule": _finite(total_power),
         }
+        active = [row for row in sublevels if row["population_weighted_vacuum_rate_s_inverse"] > 0]
+        if active and all(row.get("cartesian_dipole_strength", {}).get("signal_fraction_xyz") is not None
+                          for row in active):
+            report["vacuum_radiative_rate_fraction_xyz"] = sum(
+                (row["population_weighted_vacuum_rate_s_inverse"] / total_rate)
+                * np.asarray(row["cartesian_dipole_strength"]["signal_fraction_xyz"]) for row in active
+            ).tolist()
+        if self.native_triplet_root_index is not None:
+            report["native_triplet_root_index"] = self.native_triplet_root_index
+        return report
 
 
 def run_prepared_phosphorescence(
@@ -320,5 +431,5 @@ def run_prepared_phosphorescence(
         checks.append(attempts)
     return VibronicPhosphorescenceResult(
         float(temperature_kelvin), population, origin, electronic.sublevel_rates_resolved.copy(),
-        tuple(spectra), tuple(checks), float(coverage),
+        tuple(spectra), tuple(checks), float(coverage), electronic.native_triplet_root_index,
     )

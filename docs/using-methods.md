@@ -16,6 +16,7 @@ In a PySCF script, use `from pyscf import esd`. The [`esd.run(mol, ...)` example
 | SF-TDA roots, optical transitions and analytic gradients | [`solve_spin_flip_tda`](#spin-flip-tda-on-gpu) |
 | Analytic Hessian and HT derivative for isolated LR-TDA/C-PCM roots | [Prepared C-PCM derivatives](#analytic-derivatives-for-prepared-c-pcm-roots) |
 | AH with custom electronic data or selected FC, HT and Duschinsky terms | [`run_prepared_ah` and `harmonic_spectrum`](#spectra-from-prepared-electronic-data) |
+| All-quanta profiles and moments for harmonic spectra | [`--spectral-engine trace`](#all-quanta-harmonic-profiles-and-moments) |
 | DVR, thermal rotor plus harmonic spectators, coupled modes | [Prepared anharmonic models](#prepared-anharmonic-models) |
 
 Use the [numerical output guide](numerical-results.md) for radiative rates, lifetimes, oscillator strengths, mode analysis, and reading the CLI or Python results.
@@ -34,20 +35,47 @@ pyscf-esd molecule.xyz --model vg --process absorption --state 2 --sigma 0 --out
 - **`ah`** uses separate curvatures at the two minima and maps their normal coordinates through the Duschinsky matrix. The linear HT dipole term interferes with the constant-dipole Franck–Condon (FC) term. The CPU DFT route uses analytic gradients and ground-state curvature. It obtains excited-state curvature and HT by fitting displaced gradients and signed dipoles and checking the fits at independent points. The pure-HF control can use conventional RHF–CIS analytic derivatives when the dense response fits memory.
 - **`vg`** optimizes the ground state and uses its curvature and the vertical excited-state gradient to define two displaced harmonic surfaces of equal curvature. The CLI uses a constant dipole.
 
-Supply a closed-shell XYZ in ångström and a new output directory. Defaults are PBE0/def2-TZVPD, the first singlet root at the relaxed ground geometry, both spectra and 0 K. `--state` is one-based. Python `target_index` is zero-based. `--sigma` is a Gaussian standard deviation in cm⁻¹. The second command uses 80 cm⁻¹ FWHM via `FWHM = 2 sqrt(2 ln 2) σ`. Zero gives sticks only.
+Supply a closed-shell XYZ in ångström and a new output directory. Defaults are PBE0/def2-TZVPD, the first singlet root at the relaxed ground geometry, both spectra and 0 K. `--state` is one-based. Python `target_index` is zero-based. `--sigma` is a Gaussian standard deviation in cm⁻¹. The second command uses 80 cm⁻¹ FWHM via `FWHM = 2 sqrt(2 ln 2) σ`. Zero requests the unbroadened results.
 
-Use `--xc`, `--basis` and `--charge` for the electronic model, `--reference-checks all` to test the reference at every electronic point, and repeat `--fallback-xc XC` for ordered alternatives in the supported recovery path. `--max-quanta` and `--max-overlaps` bound the vibrational calculation. Run `pyscf-esd --help` for the full list. Check `diagnostics.json` for state assignments, the derivative route and per-spectrum completion. See the [output files](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/README.md#output) for spectra and observables.
+Use `--xc`, `--basis` and `--charge` for the electronic model, `--reference-checks all` to test the reference at every electronic point, and repeat `--fallback-xc XC` for ordered alternatives in the supported recovery path. `--max-quanta` and `--max-overlaps` bound the stick calculation. Run `pyscf-esd --help` for the full list. Check `diagnostics.json` for state assignments, the derivative route and per-spectrum completion. See the [output files](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/README.md#output) for spectra and observables.
+
+### Optimize and resume a geometry
+
+```bash
+pyscf-esd molecule.xyz --model ah --optimizer geometric \
+  --optimization-checkpoint ah-optimization --output ah.esd
+pyscf-esd molecule.xyz --model ah --optimizer geometric \
+  --optimization-checkpoint ah-optimization --resume-optimization --output ah-resumed.esd
+```
+
+The paired commands use geomeTRIC. The default automatic selection uses Cartesian steps for small or nearly linear inputs and selects geomeTRIC for suitable nonlinear systems when the package is installed. The checkpoint retains the latest accepted geometry and electronic anchor by stage. Resume verifies the numerical library versions and validates that anchor before starting a fresh optimizer history. An AH or automatic run can opt into `--root-following character` to allow independently checked changes of energy rank during the excited optimization. The selected state still needs local isolation for its derivatives. [Optimizer, restart and tracking flags](command-line.md#geometry-optimization-and-state-following)
+
+### All-quanta harmonic profiles and moments
+
+```bash
+pyscf-esd molecule.xyz --model vg --spectral-engine trace --temperature 300 --sigma 40 --output vg-profile.esd
+pyscf-esd --replay model.npz --spectral-engine trace --temperature 300 --sigma 0 --output moments.esd
+```
+
+Use `spectral_engine="trace"` with `run_vibronic`, `run_prepared_ah` or `run_harmonic_archive`. For profiles, pass `sigma_cm_inverse` in cm⁻¹. Zero requests moments alone. `result.profiles` contains the sampled Gaussian profiles by direction and `result.moments` contains the unbroadened all-line and positive-photon moments. These outputs use the same FC or affine HT operator, Duschinsky map and absorption/emission conventions as the stick route. Choose the stick engine when individual vibrational assignments are needed.
+
+The signed all-line moments include zero and negative photon energies. The solver reports positive-photon moments when its cutoff and numerical error estimates meet the requested relative tolerance for that order. A missing rate or power can accompany an available profile. The profile weights absorption by photon energy, emission by its cube and radiant power by its fourth power before applying the normalized Gaussian. Use the separate grid and moment statuses when reading the exported quantities. [Trace options and output](command-line.md#temperature-and-broadening)
 
 ## Choosing the level of theory
 
-Select the functional, orbital basis and vibrational model independently. These commands use the same harmonic model in the gas phase.
+Select the functional, orbital basis and vibrational model independently for the target state and observable. For a quantitative excited-state benchmark, a polarized triple-zeta basis is a practical starting point. Check the effect of extra polarization or diffuse functions when the state or property calls for them, especially for spatially extended states. Double-zeta calculations are inexpensive workflow controls. Quantitative use requires a basis sensitivity check on the observables being reported.
+
+Change one input at a time when measuring basis or functional sensitivity. Track the electronic state by character or overlap throughout the comparison. Check the quantities that enter the final observable, such as the 0–0 energy, relaxed geometries and vibrational progression, and use an independent reference when available. These examples vary the basis and functional separately for the same gas-phase harmonic model.
 
 ```bash
-pyscf-esd molecule.xyz --xc pbe0 --basis def2-TZVPD --model ah --output pbe0-ah.esd
-pyscf-esd molecule.xyz --xc b3lyp --basis def2-SVP --model ah --output b3lyp-ah.esd
+pyscf-esd molecule.xyz --backend cpu --xc pbe0 --basis def2-TZVPP --model ah --output pbe0-tzvpp-ah.esd
+pyscf-esd molecule.xyz --backend cpu --xc pbe0 --basis def2-QZVPP --model ah --output pbe0-qzvpp-ah.esd
+pyscf-esd molecule.xyz --backend cpu --xc b3lyp --basis def2-TZVPP --model ah --output b3lyp-tzvpp-ah.esd
 ```
 
-Use PySCF [functional aliases](https://pyscf.org/user/dft.html#predefined-xc-functionals-and-functional-aliases) such as `pbe`, `pbe0`, `b3lyp` and `cam-b3lyp` with [PySCF basis names](https://pyscf.org/user/gto.html#basis-set). The automatic DFT workflow requires a closed-shell all-electron reference and LDA or GGA XC with the required LibXC derivatives. This includes compatible global and range-separated hybrids. Meta-GGA, nonlocal correlation, empirical dispersion and ECPs are outside this workflow. The prepared analytic C-PCM derivatives require a global hybrid.
+Use PySCF functional aliases such as `pbe`, `pbe0`, `b3lyp` and `cam-b3lyp` with PySCF basis names. The automatic CPU DFT workflow requires a closed-shell all-electron reference and LDA or GGA XC with the required LibXC derivatives. This includes compatible global and range-separated hybrids. The native analytic GPU workflow and the prepared analytic C-PCM derivatives require a supported global hybrid. Native analytic SOMF slopes use global LDA/GGA response on an all-electron gas-phase RKS/TDA reference. Meta-GGA, nonlocal correlation, empirical dispersion and ECPs are outside the automatic DFT workflow. [PySCF functional aliases](https://pyscf.org/user/dft.html#predefined-xc-functionals-and-functional-aliases) · [PySCF basis names](https://pyscf.org/user/gto.html#basis-set) · [GPU requirements](gpu.md)
+
+For other levels of theory, use the prepared workflows with independently computed electronic inputs. For ISC, `prepare_isc_channel` accepts stationary geometries with supplied energies, gradients, Hessians and SOC in the documented conventions. Use the same ordered atoms and isotopes and a common electronic energy reference. Supply the SOC and its derivatives in the same spin basis and electronic phase. [Prepared spectra](prepared-data.md#reuse-two-completed-minima) · [Prepared ISC](api-reference.md#prepared-intersystem-crossing)
 
 Use `--charge 2` for a closed-shell dication or `--state 2` for the second singlet at the relaxed ground geometry. In Python, `Settings` from [`pyscf_esd.cpu`](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/cpu.py) exposes `nstates`, `grid_level`, and the SCF and response tolerances. Pass it to [`run_vibronic`](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/workflow.py) with coordinates in bohr.
 
@@ -259,6 +287,43 @@ python examples/assemble_separable_rotor.py cuts.json --output rotor-298 \
 ### Coupled modes and tunneling
 
 [`SineGalerkin2D`](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/anharmonic_plane.py) and [`SineDVR3D`](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/anharmonic_volume.py) accept prepared multi-coordinate potentials. The [formaldehyde driver](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/examples/validate_h2co_3d.py) shows the double-well and dipole inputs. [`mix_vibrational_states`](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/vibrational_mixing.py) accepts a symmetric vibrational Hamiltonian in Hartree and signed Cartesian transition dipoles in the same basis. Couplings mix the amplitudes before squaring, retaining intensity borrowing and interference. The [benzene coupling driver](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/examples/validate_benzene_spectator_mixing.py) shows how to use prepared cuts.
+
+### Separable anharmonic nonradiative rates
+
+Build the active transition measure with `positive_transition_spectrum` and pass it to `run_separable_nonradiative`. This evaluates a Gaussian Golden Rule rate with explicitly anharmonic active coordinates and thermal harmonic spectators. Supply the same gap reference to both calls. Use `"surface_centers"` for an electronic gap and `"origin"` for the 0–0 gap of the combined system.
+
+```python
+from pyscf_esd.nonradiative_spectral import run_separable_nonradiative
+
+result = run_separable_nonradiative(
+    active,
+    spectators=spectators,
+    gap_reference="surface_centers",
+    sigma_cm_inverse=50.0,
+    spectator_temperature_kelvin=298.0,
+)
+rates_by_component = result.rate_s_inverse[-1]
+```
+
+The active transition operator carries all supplied coordinate and momentum dependence. The harmonic spectators contribute vibrational energy and overlap, including Duschinsky rotation within their subspace. The model assumes separable active and spectator potentials and an active-space transition operator. The integration estimate and the omitted final active-level bound refer to the supplied finite active basis. Compare active partitions and basis sizes when judging the influence of the anharmonic coordinates.
+
+### Selecting active modes for IC and ISC
+
+Use `run_nonradiative` for a prepared IC or ISC channel. It evaluates the full harmonic reference and uses supplied cubic and quartic terms to propose an active space. Supply the terms in signed, mass-weighted initial normal coordinates. The coefficients are in Hartree divided by the corresponding powers of the coordinates, and each expansion is centered at its own surface minimum expressed in the common frame. Mixed terms and the mode-resolved SOC or derivative coupling inform the selection.
+
+```python
+from pyscf_esd import ISCBroadening, load_isc_channel, run_nonradiative
+
+channel = load_isc_channel("channel.npz")
+result = run_nonradiative(
+    channel,
+    broadening=ISCBroadening(kind="gaussian", width_cm_inverse=50.0),
+    initial_residual=initial_residual,
+    final_residual=final_residual,
+)
+```
+
+The partition is checked against the full harmonic rate using the same supplied channel, populations and linewidth before the anharmonic result can be preferred. The result records the selected modes, the harmonic baseline, a hybrid result when evaluated, and the reason for the model choice. Supply only the prepared channel and broadening to obtain the baseline with anharmonicity unassessed. The experimental comparison tests physical applicability under matched conditions. The harmonic partition check addresses the numerical effect of the model reduction on the specified channel.
 
 ## Replaying a benchmark
 

@@ -11,7 +11,7 @@ from typing import Literal, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from .harmonic import _real_array
+from .harmonic import _amplitude_array, _real_array, _squared_magnitude
 from .harmonic_moments import photon_moment_report
 
 
@@ -112,6 +112,50 @@ def _energy_units(hartree: float) -> dict[str, float]:
     }
 
 
+def _photon_energy_units(hartree: float) -> dict[str, float | None]:
+    """Energy and equivalent vacuum wavelength at a photon position."""
+    units = _energy_units(hartree)
+    wavenumber = units["cm_inverse"]
+    wavelength = 1e7 / wavenumber if wavenumber > 0 else float("inf")
+    return {**units, "vacuum_wavelength_nm": wavelength if isfinite(wavelength) else None}
+
+
+def _cartesian_dipole_strength(dipoles, strength, population, weights, total) -> dict:
+    """Sum incoherent per-transition outer products in the supplied Cartesian frame."""
+    mu = _amplitude_array(dipoles, "transition_dipole_au")
+    if mu.shape != (len(weights), 3):
+        return {"status": "unavailable_cartesian_vectors"}
+    with np.errstate(over="ignore"):
+        squared = _squared_magnitude(mu)
+        consistent = np.allclose(squared.sum(axis=1), strength, rtol=1e-10, atol=0)
+    if not consistent:
+        return {"status": "inconsistent_dipole_strength"}
+
+    amplitudes = np.sqrt(population)[:, None] * mu
+    tensor = amplitudes.T @ amplitudes.conj()
+    fractions = None
+    if total > 0:
+        bright = weights > 0
+        components = np.abs(mu[bright])
+        directions = (components / np.max(components, axis=1, keepdims=True))**2
+        directions /= directions.sum(axis=1, keepdims=True)
+        integrated = (weights[bright] / total) @ directions
+        fractions = (integrated / integrated.sum()).tolist()
+    return {
+        "status": "retained_lines",
+        "axes": ["x", "y", "z"],
+        "definition": (
+            "In the supplied Cartesian frame, tensor_ab = sum p_i mu_if,a conj(mu_if,b) in squared atomic "
+            "dipole units. The diagonal signal fractions use oscillator-strength weights for absorption "
+            "and photon-rate weights for emission. Experimental polarization also depends on orientation "
+            "and detection geometry."
+        ),
+        "real": tensor.real.tolist(),
+        "imaginary": tensor.imag.tolist(),
+        "signal_fraction_xyz": fractions,
+    }
+
+
 def _assignments(spectrum: _StickSpectrum, scheme: _QuantaScheme | None):
     initial = getattr(spectrum, "initial_quanta", None)
     final = getattr(spectrum, "final_quanta", None)
@@ -193,16 +237,31 @@ def _spectrum_summary(
         "assignment_scheme": scheme,
         "centroid_energy": None,
         "energy_standard_deviation": None,
+        "strongest_line": None,
+        "retained_signal_energy_range": None,
         "dominant_lines": [],
     }
+    dipoles = getattr(spectrum, "transition_dipole_au", None)
+    if dipoles is not None:
+        dipoles = np.asarray(dipoles)
+        summary["cartesian_dipole_strength"] = _cartesian_dipole_strength(
+            dipoles, strength, population, weights, total,
+        )
+        if summary["cartesian_dipole_strength"]["status"] != "retained_lines":
+            dipoles = None
     if scheme in ("harmonic_quanta", "dvr_levels", "dvr_level_and_spectator_quanta"):
-        origins = np.flatnonzero(np.all(initial == 0, axis=1) & np.all(final == 0, axis=1))
+        ground_initial = np.all(initial == 0, axis=1)
+        summary["excited_initial_vibration_weight_fraction"] = (
+            float(weights[~ground_initial].sum() / total) if total > 0 else None
+        )
+        origins = np.flatnonzero(ground_initial & np.all(final == 0, axis=1))
         if origins.size == 1:
             origin = origins.item()
             summary["origin_00_line"] = {
                 "stick_index": int(origin),
-                "photon_energy": _energy_units(energy[origin]),
+                "photon_energy": _photon_energy_units(energy[origin]),
                 "dipole_strength_au2": float(strength[origin]),
+                "weight_fraction": float(weights[origin] / total) if total > 0 else None,
             }
     if process == "absorption":
         absolute_weights = lines.population_weighted_oscillator_strength
@@ -230,14 +289,20 @@ def _spectrum_summary(
     line_energies = energy[positive]
     centroid = _finite(np.dot(fractions, line_energies))
     spread = sqrt(_finite(np.dot(fractions, (line_energies - centroid)**2)))
-    strongest = float(energy[np.argmax(weights)])
-    summary.update(centroid_energy=_energy_units(centroid), energy_standard_deviation=_energy_units(spread))
-    ranked = positive[np.argsort(-weights[positive], kind="stable")[:max_dominant_lines]]
-    dipoles = getattr(spectrum, "transition_dipole_au", None)
+    summary.update(
+        centroid_energy=_photon_energy_units(centroid),
+        energy_standard_deviation=_energy_units(spread),
+        retained_signal_energy_range={
+            "minimum": _photon_energy_units(line_energies.min()),
+            "maximum": _photon_energy_units(line_energies.max()),
+        },
+    )
+    ranked = positive[np.argsort(-weights[positive], kind="stable")[:max(1, max_dominant_lines)]]
+    dominant = []
     for index in ranked:
         line = {
             "stick_index": int(index),
-            "photon_energy": _energy_units(energy[index]),
+            "photon_energy": _photon_energy_units(energy[index]),
             "weight_fraction": float(weights[index] / total),
             "initial_population": float(population[index]),
             "dipole_strength_au2": float(strength[index]),
@@ -260,7 +325,9 @@ def _spectrum_summary(
         else:
             line.update(einstein_a_s_inverse=float(intrinsic_weights[index]),
                         population_weighted_photon_rate_s_inverse=float(absolute_weights[index]))
-        summary["dominant_lines"].append(line)
+        dominant.append(line)
+    summary["strongest_line"] = dominant[0]
+    summary["dominant_lines"] = dominant[:max_dominant_lines]
 
     if scheme in ("harmonic_quanta", "dvr_level_and_spectator_quanta"):
         offset = int(scheme == "dvr_level_and_spectator_quanta")
@@ -279,7 +346,7 @@ def _spectrum_summary(
                 )
             ],
         }
-    return summary, strongest
+    return summary, float(energy[ranked[0]])
 
 
 def summarize_spectral_properties(
@@ -328,7 +395,9 @@ def summarize_spectral_properties(
             "Basis coverage measures population and dipole-strength closure. "
             "Separate positive-photon bounds qualify the oscillator-strength sum (M1), "
             "radiative rate (M3), and radiant power (M4) where available. "
-            "Other line statistics describe the retained sticks."
+            "Other line statistics describe the retained sticks. The energy range uses lines with nonzero "
+            "population-weighted signal. Wavelengths are vacuum equivalents of the reported energies. "
+            "The wavelength listed for the energy centroid is hc divided by that centroid."
         ),
         "radiative_lifetime_definition": (
             "The vacuum radiative lifetime is the reciprocal of the radiative rate. "

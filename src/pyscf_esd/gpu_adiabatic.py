@@ -21,6 +21,7 @@ class _GpuElectronicSession(_ElectronicSession):
     cache_size = 4
     quadrature_grid_response = True
     ground_hessian_route = "analytic_gpu_df_rks"
+    optimization_backend = "gpu"
 
     def __init__(self, symbols, coordinates, settings, *, solvent, masses_amu=None):
         from pyscf.dft import libxc
@@ -34,10 +35,11 @@ class _GpuElectronicSession(_ElectronicSession):
         self.solvent = solvent
 
     def _ground_reference(self, molecule, previous):
-        _, reference, _, coefficients, _ = _solve_gpu_reference(
+        _, reference, residual, coefficients, attempts = _solve_gpu_reference(
             molecule, self.settings, previous, density_fitting=True, solvent=self.solvent,
         )
-        return reference, OrbitalSeed(molecule, coefficients, molecule.nelectron // 2, self.settings)
+        seed = OrbitalSeed(molecule, coefficients, molecule.nelectron // 2, self.settings)
+        return reference, seed, residual, attempts
 
     def _ground_gradient(self, reference, shape):
         with reference.mo_coeff.device:
@@ -101,15 +103,26 @@ class _GpuElectronicSession(_ElectronicSession):
         }
 
 
-def prepare_gpu_electronic(symbols, coordinates, settings, *, target_index, direct_dipole, solvent, masses_amu=None):
+def prepare_gpu_electronic(
+    symbols, coordinates, settings, *, target_index, direct_dipole, solvent, masses_amu=None,
+    optimizer="auto", optimization_checkpoint=None, resume_optimization=False, root_following="isolated",
+):
     session = _GpuElectronicSession(symbols, coordinates, settings, solvent=solvent, masses_amu=masses_amu)
     require_semilocal_xc_fourth(settings.xc)
-    return _prepare_electronic(session, target_index=target_index, direct_dipole=direct_dipole)
+    return _prepare_electronic(
+        session, target_index=target_index, direct_dipole=direct_dipole, optimizer=optimizer,
+        optimization_checkpoint=optimization_checkpoint, resume_optimization=resume_optimization,
+        root_following=root_following,
+    )
 
 
-def prepare_gpu_vg(symbols, coordinates, settings, *, target_index, solvent, masses_amu=None):
+def prepare_gpu_vg(
+    symbols, coordinates, settings, *, target_index, solvent, masses_amu=None, optimizer="auto",
+    optimization_checkpoint=None, resume_optimization=False,
+):
     session = _GpuElectronicSession(symbols, coordinates, settings, solvent=solvent, masses_amu=masses_amu)
-    minima, _ = _prepare_ground(session)
+    session.configure_optimization(optimizer, optimization_checkpoint, resume_optimization, "isolated", target_index)
+    minima, diagnostics = _prepare_ground(session)
     ground, hessian = minima[0]
     nocc = ground.seed.nocc
     dimension = nocc * (ground.seed.mo_coeff.shape[1] - nocc)
@@ -122,4 +135,4 @@ def prepare_gpu_vg(symbols, coordinates, settings, *, target_index, solvent, mas
         minimum_gap_hartree=_ROOT_GAP, ground_hessian_symmetry_tolerance=1e-5, ground_hessian=hessian,
         masses_amu=session.masses,
     )
-    return ground.coordinates, vg
+    return ground.coordinates, replace(vg, ground_optimization=diagnostics)

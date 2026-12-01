@@ -7,7 +7,7 @@ from math import isfinite
 import numpy as np
 from numpy.typing import ArrayLike
 
-from .pyscf_adapter import AdiabaticHessianParameters, VerticalGradientParameters
+from .pyscf_adapter import AdiabaticHessianParameters, VerticalGradientParameters, _as_real_array
 from .spectral_properties import HARTREE_TO_WAVENUMBER
 
 
@@ -117,9 +117,14 @@ def _mode_properties(frequencies, displacement, derivatives=None):
     ]
     if derivatives is not None:
         scales = np.linalg.norm(derivatives, axis=1) / np.sqrt(2 * frequencies)
-        for row, scale in zip(rows, scales, strict=True):
+        for row, derivative, scale in zip(rows, derivatives, scales, strict=True):
+            row["transition_dipole_derivative_e_per_sqrt_electron_mass"] = derivative.tolist()
             row["linear_ht_one_quantum_dipole_scale_au"] = float(scale)
-    return {"total_quadratic_reorganization_cm^-1": float(reorganization_cm.sum()), "modes": rows}
+    return {
+        "total_quadratic_reorganization_cm^-1": float(reorganization_cm.sum()),
+        "total_huang_rhys_displacement_factor": float(factors.sum()),
+        "modes": rows,
+    }
 
 
 def harmonic_model_properties(
@@ -128,6 +133,7 @@ def harmonic_model_properties(
     dipole_derivatives_au: ArrayLike | None = None,
     transition_dipole_at_ground_au: ArrayLike | None = None,
     direct_transition_dipole_at_excited_au: ArrayLike | None = None,
+    emission_expansion: tuple[ArrayLike, ArrayLike | None] | None = None,
 ) -> dict:
     """Return local mode descriptors for the harmonic reference Hamiltonian.
 
@@ -148,12 +154,20 @@ def harmonic_model_properties(
         excited_displacement = model.shift_au
     ground_derivatives = excited_derivatives = None
     if dipole_derivatives_au is not None:
-        ground_derivatives = np.asarray(dipole_derivatives_au, dtype=float)
-        if ground_derivatives.shape != (len(ground), 3) or not np.isfinite(ground_derivatives).all():
-            raise ValueError("provide one finite Cartesian dipole derivative per ground mode")
+        ground_derivatives = _as_real_array(
+            dipole_derivatives_au, (len(ground), 3), "ground normal-mode dipole derivatives",
+        )
         excited_derivatives = ground_derivatives if rotation is None else rotation @ ground_derivatives
+    if emission_expansion is not None:
+        excited_derivatives = emission_expansion[1]
+        if excited_derivatives is not None:
+            excited_derivatives = _as_real_array(
+                excited_derivatives, (len(excited), 3), "excited normal-mode dipole derivatives",
+            )
     result = {
         "harmonic_00_cm^-1": float(model.gap_00_hartree * HARTREE_TO_WAVENUMBER),
+        "ground_zpe_cm^-1": float(0.5 * ground.sum() * HARTREE_TO_WAVENUMBER),
+        "excited_zpe_cm^-1": float(0.5 * excited.sum() * HARTREE_TO_WAVENUMBER),
         "harmonic_zpe_shift_cm^-1": float(0.5 * (excited.sum() - ground.sum()) * HARTREE_TO_WAVENUMBER),
         "ground_at_excited": _mode_properties(ground, ground_displacement, ground_derivatives),
         "excited_at_ground": _mode_properties(excited, excited_displacement, excited_derivatives),
@@ -164,6 +178,26 @@ def harmonic_model_properties(
     }
     if rotation is not None:
         result["duschinsky_rows_excited_columns_ground"] = rotation.tolist()
+    direct_dipole = center_dipole = extrapolated = None
+    if direct_transition_dipole_at_excited_au is not None:
+        direct_dipole = _as_real_array(
+            direct_transition_dipole_at_excited_au, (3,), "direct transition dipole at excited minimum",
+        )
+        result["direct_transition_dipole_at_excited_au"] = direct_dipole.tolist()
+    if transition_dipole_at_ground_au is not None:
+        center_dipole = _as_real_array(transition_dipole_at_ground_au, (3,), "transition dipole at ground minimum")
+        result["transition_dipole_at_ground_au"] = center_dipole.tolist()
+        if ground_derivatives is not None:
+            extrapolated = center_dipole + ground_displacement @ ground_derivatives
+    if emission_expansion is not None:
+        emission_dipole = _as_real_array(emission_expansion[0], (3,), "independent emission transition dipole")
+        result["independent_emission_dipole_at_excited_au"] = emission_dipole.tolist()
+        result["modeled_emission_dipole_at_excited_au"] = emission_dipole.tolist()
+        result["emission_operator_source"] = "independent_excited_origin"
+    elif center_dipole is not None:
+        emission_dipole = extrapolated if extrapolated is not None else center_dipole
+        result["modeled_emission_dipole_at_excited_au"] = emission_dipole.tolist()
+        result["emission_operator_source"] = "linear_ht_from_ground" if extrapolated is not None else "condon_from_ground"
     vector_fields = (
         (("ground_at_excited", "cartesian_mode_derivatives_au"), ("excited_at_ground", "cartesian_mode_derivatives_au"))
         if rotation is None else
@@ -174,13 +208,7 @@ def harmonic_model_properties(
         vectors = getattr(model, attribute, None)
         if vectors is not None:
             result[surface]["cartesian_dR_dQ_inverse_sqrt_electron_mass"] = vectors.tolist()
-    if (ground_derivatives is not None and transition_dipole_at_ground_au is not None
-            and direct_transition_dipole_at_excited_au is not None):
-        center_dipole = np.asarray(transition_dipole_at_ground_au, dtype=float)
-        direct_dipole = np.asarray(direct_transition_dipole_at_excited_au, dtype=float)
-        if any(vector.shape != (3,) or not np.isfinite(vector).all() for vector in (center_dipole, direct_dipole)):
-            raise ValueError("provide finite Cartesian transition dipoles in a common frame and phase")
-        extrapolated = center_dipole + ground_displacement @ ground_derivatives
+    if extrapolated is not None and direct_dipole is not None:
         result["linear_ht_at_excited_minimum"] = {
             "extrapolated_dipole_au": extrapolated.tolist(),
             "direct_dipole_au": direct_dipole.tolist(),

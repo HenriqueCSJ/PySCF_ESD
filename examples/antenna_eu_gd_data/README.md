@@ -1,0 +1,25 @@
+# Eu and Gd hfa–TPPO time traces
+
+`traces.csv` contains 501 samples digitized from the measured curves in the supporting information of Miyazaki et al. The complexes are `[Ln(hfa)3(TPPO)2]` in 1 mM THF after Ar bubbling. The TR-PL excitation wavelength is 315 nm. Each row gives a signal identifier, delay in seconds, and intensity on the authors' normalized linear scale. The supporting-information deposit contains the PDF only. The dataset therefore represents the resolution and normalization of the published curves. [Article](https://doi.org/10.1021/acs.jpclett.4c02417) · [Supporting information](https://doi.org/10.1021/acs.jpclett.4c02417.s001)
+
+## Signals and coverage
+
+- `eu_pl_400` tracks hfa singlet fluorescence at 400 nm with 60 points from 52 ps to 8.4 ns. Treat the prompt signal as an instrument diagnostic. The SI gives a streak-camera time resolution below 30 ps, and the 1.51 ps singlet-conversion constant comes from femtosecond TAS.
+- `eu_pl_490` tracks Eu `5D2` emission at 490 nm with 80 points from 52 ps to 33.6 ns. The 1.6 ns decay and subsequent `5D1` rise are stronger tests than the very first population rise.
+- `eu_pl_585` tracks Eu `5D1` emission at 585 nm with 161 points from 52 ps to 17.27 µs. The signal covers the rise and the 1.5 µs decay.
+- `eu_pl_615` tracks Eu `5D0` emission at 615 nm with 156 points from 3.89 ns to 697 µs. The signal covers the rise near 1.5 µs and much of the later decay.
+- `gd_pl_500` tracks hfa triplet phosphorescence at 500 nm with 44 points from 0.248 to 4.329 µs. This window resolves the reported 1.2 µs triplet decay. The figure's prompt region also contains a singlet contribution and an instrument response.
+
+## Digitization
+
+For Eu, Figure S7 repeats the experimental chronograms from Figure 3(f–i) with uninterrupted colored lines and without the fitted overlays. The analysis used the native 1792 × 508 embedded image on SI page S13. Panel tick centers at image (x=228, 407.5, 586.5, 765.5, 945, 1124.5, 1304) map to `log10(time/µs) = -4 … 2`. Signal ticks at image (y=349.5, 199, 49) map to intensity (0, 0.5, 1). Least-squares calibration yielded maximum tick residuals below 0.002 decades in time and 0.0006 intensity units. Each trace was isolated by its saturated blue, cyan, green, or red pixels inside the plotting frame. The median vertical coordinate was recorded every six columns wherever trace support was separable. Values near zero retain the sign of the plotted fluctuations. Comparable points share the underlying line stroke and are correlated.
+
+For Gd, Figure S5(e) on SI page S11 contains a black measured curve, a blue dashed fit, and a red instrument response. The analysis used the native 1558 × 867 embedded image. Major tick centers at (x=958.5, 1072.5, 1185.5, 1298.5, 1411.5) map to (0, 1, 2, 3, 4) µs. Signal ticks at (y=757.5, 624.5, 492) map to (0, 0.5, 1). Maximum tick residuals were 0.0036 µs and 0.0007 intensity units. The digitization used only nearly black pixels within a broad corridor traced visually along the measured decay. It sampled eight-column intervals, searched ±2 columns where the fit overlaid the measurement, and omitted unresolved intervals. This procedure avoids using the blue fitted line to fill gaps.
+
+The curve strokes contribute about 0.01 normalized intensity units of digitization uncertainty beyond the axis calibration. Source time windows, normalization, and measurement response govern the comparison at the first and last samples. In particular, the Eu 615 nm tail requires a substantial observation-level offset to match the reported 770 µs exponential scale. The origin of that offset is unspecified by the trace normalization. Use the curves for relative shape and kinetics within each channel. Report any fitted scales, offsets, windows, and residuals.
+
+## Reported reference values
+
+The paper reports 1.51 ± 0.03 ps for the first Eu TAS component, 65.4 ± 0.2 ps for the Eu ligand triplet, 1.6 ± 0.2 ns for the `5D2` decay and `5D1` rise, 1.5 ± 0.2 µs for the `5D1` decay and `5D0` rise, approximately 770 µs for the `5D0` TR-PL decay, and 1.2 ± 0.01 µs for the Gd ligand triplet. SI Table S4 instead labels 6.6 × 10¹¹ s⁻¹ as the Eu ligand triplet decay rate, a value corresponding to the 1.51 ps first component. The main-text triplet lifetime gives 1.53 × 10¹⁰ s⁻¹ and is the timing reference here.
+
+Main Table 1 reports a separate 0.80 ms Eu lifetime, radiative and nonradiative rates of 800 and 450 s⁻¹, intrinsic Eu emission yield 0.64, overall PL yield 0.48, and sensitization efficiency 0.75. SI Table S4 lists 0.78 for the inferred ligand ISC yield. The main Table 1 footnote assigns 355 nm excitation to the overall yield, while the SI integrating-sphere methods assign 315 nm. The chronogram measurements clearly used 315 nm. Keep these conditions and source discrepancies visible when comparing absolute yields. [Article](https://doi.org/10.1021/acs.jpclett.4c02417) · [Supporting information](https://doi.org/10.1021/acs.jpclett.4c02417.s001)

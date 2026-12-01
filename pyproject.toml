@@ -15,7 +15,8 @@ dependencies = ["numpy>=1.24"]
 [project.optional-dependencies]
 pyscf = ["pyscf>=2.15.0"]
 anharmonic = ["scipy>=1.10"]
-workflow = ["pyscf>=2.15.0", "scipy>=1.10"]
+plots = ["matplotlib>=3.8"]
+workflow = ["pyscf>=2.15.0", "scipy>=1.10", "geometric>=1.1"]
 
 [project.scripts]
 pyscf-esd = "pyscf_esd.cli:main"

@@ -24,7 +24,7 @@ run_vibronic(
     target_index=0, masses_amu=None, model="auto", backend="cpu",
     solvent=None, process="both", temperature_kelvin=0.0,
     coverage=0.995, max_quanta=32, max_overlaps=250_000,
-    fallback_xc=(), progress=None,
+    fallback_xc=(), harmonic_archive=None, progress=None,
 )
 ```
 
@@ -35,6 +35,7 @@ run_vibronic(
 - `process` selects `both`, `absorption` or `emission`. Each direction uses its own initial-surface populations at `temperature_kelvin`.
 - `coverage` is the target for the numerical coverage checks. `max_quanta` bounds the adaptive total vibrational quantum cutoff. `max_overlaps` bounds the product of initial and final harmonic basis sizes.
 - `fallback_xc` is an ordered sequence of allowed alternative functional names. Each attempted functional starts a complete electronic preparation with its own root ordering.
+- `harmonic_archive` is an optional file path for the prepared harmonic model. A successful preparation writes it before automatic anharmonic screening or the spectral solve. It can be passed to `run_harmonic_archive`.
 - `progress` accepts a callback receiving one stage message as a string. `progress=print` is sufficient for console feedback.
 
 Returns `VibronicResult`. A checked calculation that cannot qualify the requested result raises `WorkflowIncomplete`. Invalid input can raise `ValueError`. [Workflow source](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/workflow.py)
@@ -63,6 +64,128 @@ The supported electronic models depend on the selected derivative route. Consult
 
 `WorkflowIncomplete` provides `diagnostics` and `partial_spectra`. The partial dictionary can be empty when failure occurred during electronic preparation. Coverage and status in the diagnostics determine how to interpret any retained lines. The numerical report aggregates those retained lines using their supplied populations. [Output interpretation](numerical-results.md)
 
+### `format_physical_report` and `write_physical_report`
+
+`format_physical_report(result_or_properties, *, detailed=True)` returns a string. For an assigned absorption or emission spectrum, `detailed=False` selects the terminal summary. `write_physical_report(result_or_properties, path)` writes a UTF-8 text report (`.txt`) or full-precision numerical data (`.json`). Both functions accept a result with `.physical_properties` or a saved properties dictionary. They use the data already present in that result. The CLI additionally computes Gaussian profiles when broadening is enabled.
+
+## Prepared intersystem crossing
+
+```python
+from dataclasses import replace
+
+from pyscf_esd import ISCBroadening, ISCPreparation, load_isc_channel, run_prepared_isc
+
+channel = load_isc_channel("S1-T1.npz")
+preparation = ISCPreparation(temperature_kelvin=77)
+width = ISCBroadening("gaussian", width_cm_inverse=250)
+result = run_prepared_isc(channel, preparation=preparation, broadening=width)
+print(result.converged, result.total_rate_s_inverse)
+
+# Independent gap and linewidth sensitivity replays.
+from pyscf_esd.spectral_properties import HARTREE_TO_WAVENUMBER
+
+shifted = replace(channel, electronic_gap_hartree=channel.electronic_gap_hartree + 100 / HARTREE_TO_WAVENUMBER)
+gap_probe = run_prepared_isc(shifted, preparation=preparation, broadening=width)
+width_probe = run_prepared_isc(channel, preparation=preparation,
+                              broadening=replace(width, width_cm_inverse=2 * width.width_cm_inverse))
+```
+
+`ISCChannel` accepts the two frequency vectors in Hartree, `electronic_gap_hartree` as the final-minus-initial electronic minimum difference, and `soc_hartree` in the declared spin basis. `rotation` and `shift_au` define `Q_f = rotation @ Q_i + shift_au`. Optional `soc_derivatives` have shape `(n_modes, n_spin)` in the signed modes at `expansion_origin="initial"` or `"final"`. The coordinates are in sqrt(electron mass)·bohr. Complex SOC values and slopes must share an electronic phase and spin basis. `save_isc_channel(path, channel)` writes these prepared data for exact nuclear replay. A normalized `spin_weights` array gives the initial sublevel populations for reverse ISC. Otherwise the total sums the resolved spin channels.
+
+`prepare_isc_channel(initial_mol, final_mol, initial_hessian, final_hessian, *, initial_energy_hartree, final_energy_hartree, initial_gradient, final_gradient, soc_hartree, ...)` builds the signed map from two completed PySCF stationary surfaces. The Hessians and gradients follow the shapes and units below. Supply corresponding ordered atoms, consistent isotope masses and the same electronic energy reference across the two independently tracked surfaces. The function also accepts `soc_cartesian_derivatives_hartree_per_bohr` with shape `(n_atoms, 3, n_spin)` at the declared expansion geometry. The Cartesian coordinate axis uses that Mole's native frame. The declared SOC spin basis is retained through alignment.
+
+`ISCPreparation(initial_quanta=((1, 0),))` selects one initial vibrational level for a two-mode model. To replay an incoherent mixture, supply one occupation vector per component and normalized `weights`. `ISCBroadening("gaussian", width_cm_inverse=w)` takes the Gaussian standard deviation. `ISCBroadening("lorentzian", width_cm_inverse=w)` takes the Lorentzian half width at half maximum. Both densities are normalized over signed mismatch in cm⁻¹.
+
+`run_prepared_isc` defaults to the all-final-level correlation method. `time_step_inverse_cm` and `time_window_inverse_cm` specify coarse seeds. The solver halves the step, doubles the window and compares to an incommensurate grid at the same physical linewidth. The default `convergence_rtol` is 0.005 and `convergence_atol_s_inverse` can set a rate-scale floor for dark channels. Use `method="explicit"` with `initial_max_quanta`, `final_max_quanta` and `max_overlaps` for small reference models. The explicit solver qualifies the retained rate against a bound from omitted coupling strength and the kernel peak. `result.to_dict()` includes the convergence checks, signed gaps, accepting-state window, preparation, width, resolved rates and spin sums.
+
+### Prepare triplet-to-ground-singlet ISC from PySCF TDA
+
+`PySCFTDASOC.reverse_isc_soc(triplet_root=0, *, triplet_phase=1)` selects the ground bra and the three Cartesian spin components of a retained native triplet ket. `triplet_root` is a zero-based index in the original TDA solution, even if the SOC matrix retains those roots in a different order. The returned `GroundTripletSOC.soc_hartree` contains the signed complex matrix elements $\langle S_0|H_{\mathrm{SO}}|T_{i,x/y/z}\rangle$ in Hartree. `triplet_phase=-1` flips the ket phase.
+
+`analytic_tda_ground_triplet_soc(triplet_tda, triplet_root=0, *, triplet_phase=1, ...)` computes the same bare Breit–Pauli SOMF matrix elements and their analytic gradients. `GroundTripletSOC.cartesian_derivatives_hartree_per_bohr` has shape `(n_atoms, 3, 3)` with nuclear Cartesian displacement on the second axis and the fixed `x, y, z` spin basis on the third. Both the SOC and its slopes use the same electronic phase. The derivatives include the integral, orbital, density and triplet-amplitude responses. This route requires a converged gas-phase all-electron CPU RKS reference with a global LDA/GGA functional, an unpruned primary grid and an isolated triplet root. Solve at least one higher triplet root when the spectrum is truncated.
+
+```python
+from pyscf_esd import analytic_tda_ground_triplet_soc, prepare_reverse_isc_channel, save_isc_channel
+
+# triplet_tda is solved at the emitting minimum. The stationary T1 and S0
+# surface data have total energies in Hartree and use a common reference.
+soc = analytic_tda_ground_triplet_soc(triplet_tda, triplet_root=0)
+reverse = prepare_reverse_isc_channel(
+    triplet_tda.mol, ground_mol, triplet_hessian, ground_hessian,
+    coupling=soc, spin_weights=(1/3, 1/3, 1/3),
+    initial_energy_hartree=triplet_energy, final_energy_hartree=ground_energy,
+    initial_gradient=triplet_gradient, final_gradient=ground_gradient,
+)
+save_isc_channel("T1-S0.npz", reverse)
+```
+
+`prepare_reverse_isc_channel` checks that the SOC was evaluated with the ordered atoms, geometry and Cartesian frame of `expansion_origin`. The default is `"initial"` for the triplet minimum. Use `"final"` if the expansion was evaluated at the ground-singlet minimum. Conventional state labels must name an excited triplet and `S0`. Descriptive labels can identify those same surfaces. With a constant `GroundTripletSOC` from the retained matrix, the adapter can also take externally qualified `soc_cartesian_derivatives_hartree_per_bohr` in the same phases and frame.
+
+`spin_weights` are nonnegative populations that sum to one in the declared spin basis. They enter the total as an incoherent average over the initial triplet sublevels. For a singlet initial state, the total sums the three accepting triplet components. `ISCPreparation` controls the initial vibrational populations independently of the spin weights. When `spin_preparation` is explicit, every conventional state label must agree with its spin direction. `save_isc_channel` writes version 2 for this explicit preparation and version 1 otherwise. `load_isc_channel` supports both versions. [Command-line replay](command-line.md#prepared-intersystem-crossing-rates)
+
+## Prepared internal conversion
+
+```python
+from pyscf_esd import ICBroadening, ICChannel, ICPreparation, run_prepared_ic, save_ic_channel
+
+# One-mode test model with the accepting one-quantum line at resonance.
+channel = ICChannel(
+    [0.01], [0.01], electronic_gap_hartree=-0.01, derivative_couplings_au=[1e-5],
+)
+result = run_prepared_ic(
+    channel, preparation=ICPreparation(initial_quanta=[0]),
+    broadening=ICBroadening("gaussian", width_cm_inverse=100),
+)
+print(result.converged, result.rate_s_inverse)
+save_ic_channel("S1-S0.npz", channel)
+```
+
+`ICChannel` uses two same-spin surfaces, labelled `S1` and `S0` by default. In each signed vibrational basis the frequencies are in Hartree and the mass-weighted coordinates are in $\sqrt{m_e}\,a_0$. `rotation` and `shift_au` give the orthogonal Duschinsky map `Q_f = rotation @ Q_i + shift_au`. Enter the final-minus-initial **electronic** minimum gap in Hartree. The solver adds the signed zero-point correction once.
+
+`derivative_couplings_au[j]` is the signed coupling $d_j=\langle\mathrm{el}_f|\partial/\partial Q_{i,j}|\mathrm{el}_i\rangle$ at the initial minimum, expressed in the same initial normal-mode basis in $1/(\sqrt{m_e}\,a_0)$. `prepare_ic_channel` takes stationary geometries, gradients and Hessians in the same units and shapes as `adiabatic_hessian` below. It also accepts `cartesian_derivative_couplings_per_bohr` with shape `(n_atoms, 3)` in the native frame of the initial geometry. Use matched atoms and isotope masses, a common electronic energy reference and a tracked electronic state pair. The adapter projects supplied Cartesian couplings onto the initial modes.
+
+### Prepare an excited-state pair from PySCF TDA
+
+`analytic_tda_pair_derivative_coupling(td, final_root, initial_root, *, final_phase=1, initial_phase=1, ...)` uses one solved spin manifold at the kinetic initial geometry. Supply singlet TDA for an $S_n\to S_m$ pair or triplet TDA for a $T_n\to T_m$ pair in one common spin component. Both zero-based indices select excited roots. `TDAPairDerivativeCoupling.cartesian_per_bohr` contains $\langle\mathrm{el}_f|\nabla_R|\mathrm{el}_i\rangle$ in bohr⁻¹ with shape `(n_atoms, 3)`. The result reports `vertical_gap_hartree` in the derivative denominator convention (initial minus final at this geometry), root separations and response diagnostics. The prepared adiabatic gap uses the final-minus-initial energy difference of the two stationary minima.
+
+Each phase argument multiplies its native real TDA root by `+1` or `-1`. Swapping the roots at the same geometry with the same physical phases reverses the sign of the coupling. The routine differentiates the spin-adapted singles with the moving orbital connection in the native Cartesian frame and uses no electron-translation-factor correction. It requires a converged gas-phase all-electron CPU RKS reference, a global LDA/GGA functional, the unpruned primary grid and isolated roots. Solve at least one higher root when the spectrum is truncated. Both conventional and supported full-metric density-fitted CPU references are available through the analytic response.
+
+```python
+from pyscf_esd import analytic_tda_pair_derivative_coupling, prepare_tda_ic_channel, save_ic_channel
+
+# td is solved at the initial minimum and includes the first three roots.
+nac = analytic_tda_pair_derivative_coupling(td, final_root=0, initial_root=1)
+pair = prepare_tda_ic_channel(
+    td.mol, final_mol, initial_hessian, final_hessian,
+    coupling=nac,
+    initial_energy_hartree=initial_energy, final_energy_hartree=final_energy,
+    initial_gradient=initial_gradient, final_gradient=final_gradient,
+)
+save_ic_channel("excited-pair.npz", pair)
+```
+
+The adapter checks the NAC's ordered atoms, geometry and frame against the supplied initial molecule and projects the vector onto the signed initial normal modes. Custom labels can describe the tracked states or renumber the spectroscopic ranks. Conventional labels must identify distinct excited states in the NAC's spin manifold. The Hessians and gradients use the [stationary-surface units](#adiabatic_hessian). The archived channel can be replayed with `load_ic_channel` and `run_prepared_ic`.
+
+### Ground–excited GPU coupling and IC replay
+
+For gas-phase singlet TDA on GPU, call `point.cartesian_derivative_coupling(root_index, phase=phase)` on the converged `pyscf_esd.gpu.solve_point` result at the initial excited-state geometry. Pass the returned array as `cartesian_derivative_couplings_per_bohr` and use `point.mol` as the initial molecule. The zero-based root and the phase sign must match the tracked state at that geometry. Request at least one higher root unless the full TDA space is solved. The method checks separation from S0 and neighboring roots and uses the vertical excitation energy at that geometry for the native derivative coupling.
+
+The GPU adapter supports closed-shell all-electron LDA/GGA references, including hybrids. It uses the experimental GPU4PySCF 1.9.2 direct or density-fitted NAC interface with fixed XC quadrature and the standard Z-vector. Increase `Settings.grid_level` to check residual quadrature effects and use `Settings.cphf_conv_tol` and `Settings.cphf_max_cycle` to control the response solve. The adapter checks the preconditioned response residual against the requested tolerance or $\sqrt{\epsilon_{64}}$, whichever is larger, to account for the native FP64 Krylov cutoff. Set `electron_translation=True` to apply the native electron-translation-factor correction. This replaces the asymmetric AO overlap term to restore translational invariance in the continuous-grid limit and can change the coupling projected onto vibrational modes. Record the convention used when comparing rates. [GPU4PySCF NAC source](https://github.com/pyscf/gpu4pyscf/blob/v1.9.2/gpu4pyscf/nac/tdrks.py)
+
+The weak-coupling model uses the constant first-order nuclear operator $-\sum_j d_j\,\partial/\partial Q_{i,j}$. It sums the signed mode amplitudes coherently for each initial–final vibrational pair. `ICPreparation` accepts a Boltzmann temperature (default 0 K), one occupation vector, or multiple vectors with normalized population `weights`. `ICBroadening` takes a Gaussian standard deviation or Lorentzian half width at half maximum in cm⁻¹. The supplied width is the resonance kernel for the rate.
+
+`run_prepared_ic` uses all final vibrational levels by default and validates the time integration. Use `method="explicit"` with occupation and overlap limits to check small models. The result includes the scalar rate in s⁻¹, numerical convergence status, integrated coupling strength in Hartree² and an error estimate for the selected kernel. The model assumes harmonic wells and a geometry-independent derivative coupling and omits higher-order derivative terms. It requires an electronic NAC and a weakly coupled state pair away from a conical intersection.
+
+For an unconverged downhill Gaussian correlation calculation at 0 K or with a selected incoherent mixture, the solver can repeat the integration with an exponential tilt of the vibrational transition strengths. The Gaussian argument shifts analytically, preserving the same broadened rate while reducing cancellation. The retry requires a uniformly stable tilted final-mode covariance, bounds sampling aliases and truncation from the positive spectral measure, and checks the result against the original numerical error interval. A successful retry records the tilt, the original estimate, and the additional alias and roundoff diagnostics. If the retry fails these checks or cannot meet the supplied time-grid budget and convergence tolerances, the original numerical status and estimate are retained.
+
+`load_ic_channel(path)` replays numeric inputs written with `save_ic_channel(path, channel)`. [Command-line replay](command-line.md#prepared-internal-conversion-rates)
+
+### Check coupling slopes from retained samples
+
+`phase_matched_coupling_slopes(coarse_samples, fine_samples, *, coarse_step, coarse_state_overlaps, fine_state_overlaps, minimum_overlap=0.9, atol=1e-8, rtol=0.01)` accepts samples already tracked at `(-h, +h)` and `(-h/2, +h/2)` per direction. Each coupling array has shape `(n_directions, 2, ...)`. Each overlap array has shape `(n_directions, 2, 2)` and holds the signed overlap of the displaced final and initial real states with their respective reference states, in that order. Use the same geometry frame and, for SOC, the same fixed spin basis throughout. The function aligns the signs and checks the difference between the two centered estimates. `CouplingSlopes.derivatives` contains the fine-step estimate and `step_halving_change` records the componentwise change. Units follow the supplied coupling and displacement units.
+
+Qualified Cartesian SOC slopes can enter `prepare_reverse_isc_channel`. NAC slopes characterize the local variation, while `run_prepared_ic` uses the constant NAC at the initial minimum. Asymmetric-water tests compared the pair NACs with spin-adapted determinant overlaps and the bare SOC slopes with phased displaced SOMF matrices at 0.001 and 0.0005 bohr. The largest directional differences across both steps were $1.31\times10^{-7}$ bohr⁻¹ for the singlet pair, $4.23\times10^{-8}$ bohr⁻¹ for the triplet pair and $2.68\times10^{-11}$ Hartree/bohr for the SOC slope. The tests also exercised weak-coupling rates and archive replay.
+
 ## Prepared harmonic models
 
 ### `adiabatic_hessian`
@@ -89,13 +212,30 @@ Returns `AdiabaticHessianParameters` with the two frequency arrays, `gap_00_hart
 ```text
 run_prepared_ah(
     parameters, transition_dipole_au, *, electronic_method,
-    dipole_derivatives_au=None, process="both",
+    dipole_derivatives_au=None, emission_transition_dipole_au=None,
+    emission_dipole_derivatives_au=None, process="both",
     temperature_kelvin=0.0, coverage=0.995,
     max_quanta=32, max_overlaps=250_000, progress=None,
 )
 ```
 
 `parameters` is an `AdiabaticHessianParameters` object. `electronic_method` is a nonempty description of the method that produced both surfaces. The dipole has shape `(3,)` in e·bohr and refers to the ground minimum. Optional derivatives have shape `(n_modes, 3)` with respect to its signed ground normal coordinates. The resulting `VibronicResult` identifies electronic validation as `caller_supplied` and runs the ordinary adaptive nuclear coverage checks. [Prepared AH example](prepared-data.md#reuse-two-completed-minima)
+
+Supply `emission_transition_dipole_au` to use an independent expansion at the excited origin. Optional `emission_dipole_derivatives_au` refer to the signed excited normal coordinates. Both dipoles and the derivative vector components use the common Cartesian frame. Without an independent expansion, emission uses the ground expansion evaluated in the excited coordinates.
+
+### Harmonic archive
+
+```text
+save_harmonic_model(
+    path, parameters, transition_dipole_au, *, electronic_method,
+    dipole_derivatives_au=None, emission_transition_dipole_au=None,
+    emission_dipole_derivatives_au=None, metadata=None,
+)
+load_harmonic_model(path)
+run_harmonic_archive(path, **nuclear_options)
+```
+
+The writer uses the same AH parameters and dipole inputs as `run_prepared_ah`. The parent directory must exist. The file is replaced atomically after a successful write. Optional source metadata is a JSON-compatible mapping. The loader validates the version and its numeric arrays with pickling disabled and returns `PreparedHarmonicModel`. Use its `.parameters`, `.metadata` and dipole attributes for inspection. Call `.run(...)` or `run_harmonic_archive(...)` with `process`, `temperature_kelvin`, `coverage`, `max_quanta`, `max_overlaps` or `progress` to use the same adaptive harmonic solver. [Archive examples and conventions](prepared-data.md#save-and-replay-a-harmonic-model)
 
 ### `vertical_gradient`
 
@@ -150,6 +290,23 @@ thermal_harmonic_spectrum(
 ```
 
 Uses the same harmonic coordinate and phase conventions. It returns a `ThermalSeparableSpectrum` evaluated through the all-quanta thermal characteristic function. `fwhm_cm_inverse` is the full Gaussian width. `step_cm_inverse` controls the spectral mesh independently. `include_dipole_strength_density=True` retains the reduced dipole-strength profile as an additional array. Photon-weighted profiles retain the E or E³ factor for absorption or emission. [Thermal source](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/thermal_separable.py)
+
+### `harmonic_trace_moments`
+
+This opt-in prototype computes moments of orders 0 through 4 from a harmonic Franck–Condon or linear Herzberg–Teller model, including at finite temperature. Supply initial and final frequencies in Hartree and the signed final-minus-initial 0–0 gap in Hartree (usually negative for emission). The coordinate convention is `Q_final = rotation @ Q_initial + shift_au`, with dipole derivatives in the initial coordinates.
+
+```python
+from pyscf_esd import harmonic_trace_moments
+
+result = harmonic_trace_moments(
+    [0.005], [0.005], gap_00_hartree=0.10,
+    transition_dipole_au=[1.0, 0.0, 0.0], temperature_kelvin=298.15,
+)
+first = result.moments[1]
+print(first.positive_photon_moment, first.positive_photon_error_estimate)
+```
+
+`all_line_moment` sums signed photon energies raised to the requested order, weighted by thermal population and squared transition dipole. Its units are squared atomic dipole units times Hartree to that order. Each order also reports a numerical error estimate and an upper bound on the contribution from nonpositive photon energies. The bound uses numerically evaluated traces. `positive_photon_moment` is available when the estimated error meets `relative_tolerance`, and is `None` otherwise. Qualified orders give population-weighted oscillator strength for absorption (order 1), or the vacuum Einstein A rate and radiant power for emission (orders 3 and 4).
 
 ## Sampled anharmonic surfaces
 
@@ -223,9 +380,11 @@ The rotor-coordinate helpers `bond_rotation`, `project_torsion`, `project_specta
 
 ## Electronic derivative results
 
-`analytic_molecular_tda_hessian(td, root_index, *, cphf_tolerance=1e-10, response_tolerance=1e-8, root_gap_tolerance=1e-5, max_cycle=150, progress=None)` accepts the supported GPU4PySCF equilibrium LR-TDA reference. `progress` receives `(stage, completed, total)`.
+`analytic_molecular_tda_hessian(td, root_index, *, cphf_tolerance=1e-10, response_tolerance=1e-8, root_gap_tolerance=1e-5, max_cycle=150, progress=None, check_mixed_symmetry=False)` accepts the supported GPU4PySCF equilibrium LR-TDA reference. `progress` receives `(stage, completed, total)`.
 
 `MolecularTDAHessian.hessian` is the total excited-state Cartesian Hessian in Hartree/bohr². `excitation_gradient` is the gradient of the TDA excitation gap, so add the reference gradient for a total excited-state gradient. The other fields provide `excitation_hartree`, `orbital_response_residual`, `orbital_adjoint_residual`, `root_residual`, `root_separation_hartree` and `tda_response_residual`.
+
+Set `check_mixed_symmetry=True` to evaluate all ordered Cartesian pairs of the mixed operator term. The routine checks the largest absolute difference between swapped orders against 10⁻⁸ Hartree/bohr² before mirroring. On success, `mixed_operator_asymmetry` reports that difference, and assembly uses the same lower-triangle values as the standard calculation. The default evaluates one triangle and returns `None` for this diagnostic.
 
 `analytic_tda_transition_dipole(td, root_index, *, phase=1.0, root_gap_tolerance=1e-5, response_tolerance=1e-8, cphf_conv_tol=1e-10, cphf_max_cycle=100)` returns `TDADipoleResult`. Its `dipole` has shape `(3,)` in e·bohr. `derivative[a, x, d]` gives the derivative of dipole component `d` with respect to nuclear coordinate `(a, x)`, in e. Additional fields report the root index, separation, root and adjoint residuals, translation error and rotation error. [Supported reference and setup](api.md#analytic-hessian-and-ht-from-a-prepared-solvated-tda-root)
 

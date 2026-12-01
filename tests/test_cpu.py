@@ -13,6 +13,7 @@ from pyscf_esd.cpu import (
     ReferenceStabilityUnresolvedError,
     Settings,
     UnstableReferenceError,
+    _MAX_COMPLETE_STABILITY_DIMENSION,
     _checked_excited_gradient,
     _dense_tda_retry,
     _make_mean_field,
@@ -305,8 +306,72 @@ class CpuBackendTests(unittest.TestCase):
         self.assertLess(mode @ (diagonal * mode), 0.0)
 
     @unittest.skipUnless(find_spec("pyscf") and find_spec("pyscf.gto"), "PySCF Davidson is required")
+    def test_stability_resolves_dense_positive_low_rank_updates(self):
+        dimension = 400
+        for seed in (17, 41, 55):
+            with self.subTest(seed=seed):
+                rng = np.random.default_rng(seed)
+                diagonal = np.sort(rng.uniform(0.6, 40.0, dimension))
+                factors = rng.normal(size=(dimension, 8)) / 20.0
+                matrix = np.diag(diagonal) + 2.5 * factors @ factors.T
+                expected = np.linalg.eigvalsh(matrix)[0]
+                self.assertGreaterEqual(expected, diagonal[0])
+                result = _stability_curvature(lambda vector: matrix @ vector, diagonal, -1e-5)
+                self.assertIsNone(result.below_threshold_direction)
+                self.assertAlmostEqual(result.curvature, expected, places=11)
+
+    @unittest.skipUnless(find_spec("pyscf") and find_spec("pyscf.gto"), "PySCF Davidson is required")
+    def test_stability_resolves_rank_one_spectra_across_the_cutoff(self):
+        dimension = 400
+        cutoff = -1e-5
+        vector = np.random.default_rng(127).normal(size=dimension)
+        vector /= np.linalg.norm(vector)
+        background = 2e-4
+        for lowest in (-2e-4, cutoff - 5e-8, cutoff + 5e-8, 2e-7):
+            with self.subTest(lowest=lowest):
+                shift = lowest - background
+                diagonal = background + shift * vector**2
+
+                def apply(trial):
+                    return background * trial + shift * vector * (vector @ trial)
+
+                result = _stability_curvature(apply, diagonal, cutoff)
+                direction = result.below_threshold_direction
+                if lowest < cutoff:
+                    self.assertIsNotNone(direction)
+                    self.assertAlmostEqual(np.linalg.norm(direction), 1.0)
+                    self.assertLess(direction @ apply(direction), cutoff)
+                else:
+                    self.assertIsNone(direction)
+                    self.assertAlmostEqual(result.curvature, lowest, places=12)
+
+    @unittest.skipUnless(find_spec("pyscf") and find_spec("pyscf.gto"), "PySCF Davidson is required")
+    def test_stability_finds_a_lower_mode_missed_by_positive_ritz_pairs(self):
+        dimension = 32
+        vector = np.r_[0.0, 0.0, np.ones(dimension - 2)] / np.sqrt(dimension - 2)
+        background = 2e-4
+        matrix = background * np.eye(dimension) - 4e-4 * np.outer(vector, vector)
+        trial = np.eye(dimension)[:2]
+
+        def spurious_ritz(apply_many, *args, **kwargs):
+            # The batched action agrees on the first rows, but hides the lower mode.
+            apply_many(trial)
+            apply_many(np.stack((vector, trial[0])))
+            return [True, True], [background] * 2, trial
+
+        with patch("pyscf.lib.davidson1", side_effect=spurious_ritz):
+            result = _stability_curvature(
+                lambda guess: matrix @ guess, np.diag(matrix), -1e-5,
+                block_operator=lambda rows: background * rows,
+            )
+        self.assertAlmostEqual(result.curvature, -2e-4)
+        direction = result.below_threshold_direction
+        self.assertIsNotNone(direction)
+        self.assertLess(direction @ matrix @ direction, -1e-5)
+
+    @unittest.skipUnless(find_spec("pyscf") and find_spec("pyscf.gto"), "PySCF Davidson is required")
     def test_stability_rejects_unverified_ritz_results_and_restarts_reproducibly(self):
-        diagonal = np.linspace(0.1, 1.0, 32)
+        diagonal = np.linspace(0.1, 1.0, _MAX_COMPLETE_STABILITY_DIMENSION + 1)
         trial = np.eye(len(diagonal))[:2]
         checked_seeds = []
         for flags, values in (([False, True], diagonal[:2]), ([True, True], [-0.1, diagonal[1]])):

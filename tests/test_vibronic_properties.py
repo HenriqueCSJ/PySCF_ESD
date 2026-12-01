@@ -41,7 +41,46 @@ class VibronicModelPropertiesTests(unittest.TestCase):
         excited = report["excited_at_ground"]["modes"]
         self.assertAlmostEqual(ground[0]["huang_rhys_displacement_factor"], .005 * 9 / 2)
         self.assertAlmostEqual(excited[0]["huang_rhys_displacement_factor"], .02 * 4 / 2)
+        self.assertAlmostEqual(report["ground_at_excited"]["total_huang_rhys_displacement_factor"],
+                               (.005 * 9 + .01 * 4) / 2)
+        self.assertAlmostEqual(report["excited_at_ground"]["total_huang_rhys_displacement_factor"],
+                               (.02 * 4 + .03 * 9) / 2)
+        self.assertAlmostEqual(report["ground_zpe_cm^-1"], (.005 + .01) / 2 * 219474.63136314)
+        self.assertAlmostEqual(report["excited_zpe_cm^-1"] - report["ground_zpe_cm^-1"],
+                               report["harmonic_zpe_shift_cm^-1"])
+        slope = "transition_dipole_derivative_e_per_sqrt_electron_mass"
+        np.testing.assert_allclose([row[slope] for row in ground], [[.01, 0, 0], [0, .02, 0]])
+        np.testing.assert_allclose([row[slope] for row in excited], [[0, .02, 0], [-.01, 0, 0]])
+        self.assertEqual(report["transition_dipole_at_ground_au"], [.1, 0, 0])
+        self.assertEqual(report["direct_transition_dipole_at_excited_au"], [.13, -.04, 0])
+        np.testing.assert_allclose(report["modeled_emission_dipole_at_excited_au"], [.13, -.04, 0])
+        self.assertEqual(report["emission_operator_source"], "linear_ht_from_ground")
         self.assertAlmostEqual(report["linear_ht_at_excited_minimum"]["vector_error_norm_au"], 0)
+
+    def test_report_distinguishes_condon_transfer_and_independent_emission_expansion(self):
+        model = SimpleNamespace(
+            ground_frequencies_hartree=np.array([.01]), excited_frequencies_hartree=np.array([.02]),
+            gap_00_hartree=.1, rotation=np.eye(1), shift_au=np.array([2]),
+        )
+        ground_dipole = [.1, -.2, 0]
+        direct = [.3, 0, 0]
+        condon = harmonic_model_properties(
+            model, transition_dipole_at_ground_au=ground_dipole,
+            direct_transition_dipole_at_excited_au=direct,
+        )
+        self.assertEqual(condon["direct_transition_dipole_at_excited_au"], direct)
+        self.assertEqual(condon["modeled_emission_dipole_at_excited_au"], ground_dipole)
+        self.assertEqual(condon["emission_operator_source"], "condon_from_ground")
+        independent = harmonic_model_properties(
+            model, transition_dipole_at_ground_au=ground_dipole,
+            emission_expansion=(direct, [[0, -.04, 0]]),
+        )
+        self.assertEqual(independent["modeled_emission_dipole_at_excited_au"], direct)
+        self.assertEqual(independent["emission_operator_source"], "independent_excited_origin")
+        slope = "transition_dipole_derivative_e_per_sqrt_electron_mass"
+        self.assertEqual(independent["excited_at_ground"]["modes"][0][slope], [0, -.04, 0])
+        self.assertNotIn(slope, independent["ground_at_excited"]["modes"][0])
+        self.assertNotIn("linear_ht_at_excited_minimum", independent)
 
     def test_condon_and_ht_reconstruct_the_transition_including_interference(self):
         for temperature in (0, 300):

@@ -14,14 +14,14 @@ from heapq import heappop, heappush, nsmallest
 from itertools import combinations, product
 from math import comb
 from numbers import Integral
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .anharmonic import _degeneracy_tolerance
 from .cpu import ElectronicConvergenceError, ReferenceStabilityUnresolvedError, UnstableReferenceError
-from .harmonic import HarmonicSpectrum, _KB_HARTREE_PER_K, _fc_overlaps, _fock_states
+from .harmonic import HarmonicSpectrum, _KB_HARTREE_PER_K, _fc_overlaps, _fock_states, _harmonic_state_count
 from .pyscf_adapter import AdiabaticHessianParameters
 from .state_tracking import StateTrackingError
 
@@ -38,6 +38,7 @@ _MIN_STATE_OVERLAP_SQUARED = 0.998
 _MAX_PROBED_PAIRS = 15
 _MAX_PROBED_TRIPLES = 4
 _MAX_VCI_STATES = 1100
+_MIN_VCI_PADDING = 3
 _MAX_VCI_PADDING = 7
 _AXIS_RADII = (0.8, 1.8, 2.6, 3.5)
 _AXIS_POINTS = np.array(sorted(x * sign for x in _AXIS_RADII for sign in (-1, 1)))
@@ -207,7 +208,9 @@ class AutomaticAnharmonic:
         )
 
 
-def prepare_anharmonic(electronic: _ElectronicSurfaces) -> AutomaticAnharmonic:
+def prepare_anharmonic(
+    electronic: _ElectronicSurfaces, *, progress: Callable[[str], None] | None = None,
+) -> AutomaticAnharmonic:
     """Screen direct cuts about the two minima and prepare any local correction.
 
     The fixed screening policy has no experimental inputs. Alternate verified
@@ -248,6 +251,25 @@ def prepare_anharmonic(electronic: _ElectronicSurfaces) -> AutomaticAnharmonic:
         diagnostics["status"] = "corrected"
         return AutomaticAnharmonic(electronic, diagnostics, None, direct)
 
+    def record_required_correction():
+        if "vci_basis" in diagnostics:
+            return
+        modes = model.ground_frequencies_hartree.size
+        minimum_states = _harmonic_state_count(modes, _MIN_VCI_PADDING)
+        diagnostics["vci_basis"] = {
+            "mode_count": modes,
+            "minimum_padding_quanta": _MIN_VCI_PADDING,
+            "minimum_states": minimum_states,
+            "cap_states": _MAX_VCI_STATES,
+            "within_cap": minimum_states <= _MAX_VCI_STATES,
+            "surface_eligible": False,
+        }
+        if progress is not None:
+            progress(
+                f"A local correction requires at least {minimum_states:,} padded VCI states "
+                f"with a cap of {_MAX_VCI_STATES:,} states"
+            )
+
     displacement = model.shift_au
     surface_inputs = (
         ("ground", electronic.ground_coordinates_bohr, model.ground_frequencies_hartree,
@@ -278,7 +300,8 @@ def prepare_anharmonic(electronic: _ElectronicSurfaces) -> AutomaticAnharmonic:
             if minimum is None:
                 minimum = evaluate(np.zeros_like(center))
             surfaces.append(_fit_surface(
-                evaluate, float(minimum), omega, cartesian_modes, projected_displacement, report,
+                evaluate, float(minimum), omega, cartesian_modes, projected_displacement,
+                report, record_required_correction,
             ))
         except (ReferenceStabilityUnresolvedError, UnstableReferenceError):
             raise
@@ -286,11 +309,20 @@ def prepare_anharmonic(electronic: _ElectronicSurfaces) -> AutomaticAnharmonic:
             diagnostics["reasons"].append(f"{name} surface: {error}")
             return AutomaticAnharmonic(electronic, diagnostics, None)
 
-    diagnostics["status"] = "corrected" if any(s.terms for s in surfaces) else "harmonic_screened"
+    basis = diagnostics.get("vci_basis")
+    if basis is not None:
+        basis["surface_eligible"] = True
+        if not basis["within_cap"]:
+            diagnostics["reasons"].append(
+                f"the smallest padded VCI basis requires {basis['minimum_states']:,} states, "
+                f"exceeding the {basis['cap_states']:,}-state cap"
+            )
+            return AutomaticAnharmonic(electronic, diagnostics, None)
+    diagnostics["status"] = "corrected" if basis is not None else "harmonic_screened"
     return AutomaticAnharmonic(electronic, diagnostics, (surfaces[0], surfaces[1]))
 
 
-def _fit_surface(evaluate, minimum, omega, cartesian_modes, projected_displacement, report):
+def _fit_surface(evaluate, minimum, omega, cartesian_modes, projected_displacement, report, record_required_correction):
     # Use dimensionless x = sqrt(omega) Q so the sampled harmonic cut
     # is omega*x²/2. The fit adds only terms above quadratic order.
     modes = omega.size
@@ -334,6 +366,8 @@ def _fit_surface(evaluate, minimum, omega, cartesian_modes, projected_displaceme
             "cubic_hartree": float(coefficients[0]), "quartic_hartree": float(coefficients[1]),
             "corrected": bool(needs_correction),
         })
+        if needs_correction:
+            record_required_correction()
         if np.min(values) < -harmonic_tolerance or any(
             np.min(np.diff(side)) < -harmonic_tolerance for side in (values[:4][::-1], values[4:])
         ):
@@ -356,12 +390,12 @@ def _fit_surface(evaluate, minimum, omega, cartesian_modes, projected_displaceme
         # contributions cancel on the equal-amplitude directions.
         terms.extend(_mixed_terms(
             at, omega, subset, _PAIR_POWERS, ((1.8, 1.8), (0.8, 1.8)),
-            ((2.6, 0.8), (0.8, 2.6)), pair_reports,
+            ((2.6, 0.8), (0.8, 2.6)), pair_reports, record_required_correction,
         ))
     for subset in triples:
         terms.extend(_mixed_terms(
             at, omega, subset, _TRIPLE_POWERS, ((1.8, 1.8, 1.8),),
-            ((0.8, 1.8, 1.8), (1.8, 0.8, 1.8), (1.8, 1.8, 0.8)), triple_reports,
+            ((0.8, 1.8, 1.8), (1.8, 0.8, 1.8), (1.8, 1.8, 0.8)), triple_reports, record_required_correction,
         ))
     for point in _mixed_check_points(displacement):
         expected = 0.5 * omega @ point**2 + sum(term.value(point) for term in terms)
@@ -381,7 +415,7 @@ def _fit_surface(evaluate, minimum, omega, cartesian_modes, projected_displaceme
     return _LocalSurface(omega, tuple(terms))
 
 
-def _mixed_terms(at, omega, modes, powers, fit_radii, validation_radii, reports):
+def _mixed_terms(at, omega, modes, powers, fit_radii, validation_radii, reports, record_required_correction):
     # Isolate the many-mode potential increment via the n-mode expansion of
     # direct energies. Lower-dimensional cuts are shared across increments.
     support = len(modes)
@@ -420,6 +454,7 @@ def _mixed_terms(at, omega, modes, powers, fit_radii, validation_radii, reports)
     reports.append(record)
     if not needs_correction:
         return ()
+    record_required_correction()
     coefficients = np.linalg.lstsq(_mixed_design(points, powers), sampled, rcond=None)[0]
     validation = signed_points(validation_radii)
     held_out = np.array([increment(point) for point in validation])
@@ -578,13 +613,15 @@ def _local_states(surface, cutoff, label, *, thermal_energy=0.0):
             report["thermal_partition"] = {"method": "exact_harmonic_partition",
                                            "omitted_population_upper_bound": max(0., 1. - float(population.sum()))}
         return _VibrationalStates(basis, basis, energies, np.eye(retained), population=population), report
-    min_padding = 4 if comb(modes + cutoff + 4, modes) <= _MAX_VCI_STATES else 3
-    if comb(modes + cutoff + min_padding, modes) > _MAX_VCI_STATES:
+    min_padding = _MIN_VCI_PADDING
+    if _harmonic_state_count(modes, cutoff + min_padding + 1) <= _MAX_VCI_STATES:
+        min_padding += 1
+    if _harmonic_state_count(modes, cutoff + min_padding) > _MAX_VCI_STATES:
         raise AnharmonicUnavailableError(f"the {label} state range leaves insufficient room for a VCI basis check")
     thermal_order = bool(thermal_energy)
     previous = _vci_states(surface, cutoff, min_padding - 1, 3.5, 4.5, thermal_order=thermal_order)
     for padding in range(min_padding, _MAX_VCI_PADDING + 1):
-        if comb(modes + cutoff + padding, modes) > _MAX_VCI_STATES:
+        if _harmonic_state_count(modes, cutoff + padding) > _MAX_VCI_STATES:
             break
         result = _vci_states(surface, cutoff, padding, 3.5, 4.5, thermal_order=thermal_order)
         energy_error, state_overlap = _compare_states(previous, result)

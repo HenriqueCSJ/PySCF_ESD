@@ -65,6 +65,12 @@ class PySCFTDASOCTests(unittest.TestCase):
         rates = matrices.phosphorescence(0, temperature_kelvin=77)
         np.testing.assert_allclose(rates.photon_energy_hartree, .20, atol=1e-6)
         self.assertIsNotNone(rates.vacuum_radiative_rate_s_inverse)
+        upper = matrices.phosphorescence(1).physical_properties
+        self.assertEqual(upper["native_triplet_root_index"], 1)
+        self.assertEqual(upper["retained_triplet_root_indices"], [1, 0])
+        self.assertEqual(upper["retained_singlet_root_indices"], [1, 0])
+        np.testing.assert_allclose([row["photon_energy"]["hartree"] for row in upper["sublevels"]],
+                                   .32, atol=1e-6)
 
         singlet.converged[0] = False
         with self.assertRaisesRegex(ValueError, "converge"):

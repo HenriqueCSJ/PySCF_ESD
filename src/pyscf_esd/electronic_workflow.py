@@ -6,16 +6,20 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from numbers import Integral
+from os import PathLike
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ._output import report_progress
 from .cis_hessian import analytic_cis_hessian, analytic_cis_transition_dipole
 from .cpu import (
     ElectronicConvergenceError, ElectronicPoint, OrbitalSeed, ReferenceStabilityUnresolvedError, Settings,
-    UnstableReferenceError,
-    _checked_array, _scf_residual, _solve_reference, build_molecule, check_restricted_reference, solve_point,
+    ScfAttempt, UnstableReferenceError,
+    _checked_array, _pcm_settings, _scf_residual, _singlet_root_properties, _solve_reference, build_molecule,
+    check_restricted_reference, solve_point,
 )
+from .geometry_optimization import OptimizationCheckpoint, optimize_geometric, select_optimizer
 from .pyscf_adapter import AdiabaticHessianParameters, _validated_masses, adiabatic_hessian
 from .state_tracking import StateTrackingError, orbital_overlap_blocks, track_state
 from .vibronic_properties import electronic_relaxation_properties, harmonic_model_properties
@@ -28,6 +32,8 @@ _SUBSPACE_LOSS_LIMIT = 0.10
 _CACHE_SIZE = 64  # Native PySCF objects can retain large integral and grid arrays
 _DIPOLE_ABSOLUTE_TOLERANCE_AU = 2e-6
 _DIPOLE_RELATIVE_TOLERANCE = 0.065
+_CHARACTER_STEP_BOHR = 0.025
+_CHARACTER_RANK_CHECK_BOHR = 0.0025
 
 
 @dataclass(frozen=True)
@@ -51,6 +57,9 @@ class ElectronicPreparation:
     excited_energy_hartree: float
     alternate_excited_coordinates_bohr: tuple[_Real, ...]
     alternate_ground_coordinates_bohr: tuple[_Real, ...]
+    masses_amu: _Real | None = None
+    settings: Settings | None = None
+    transition_dipole_at_excited_au: _Real | None = None
 
 
 @dataclass
@@ -60,6 +69,9 @@ class _GroundPoint:
     energy: float
     gradient: _Real
     mean_field: object
+    scf_residual: float
+    scf_attempts: tuple[ScfAttempt, ...]
+    hessian_asymmetry: float | None = None
 
 
 @dataclass
@@ -70,6 +82,8 @@ class _TrackedPoint:
     phase: int
     gradient: _Real | None = None
     curvature_diagnostics: dict = field(default_factory=dict)
+    tracking_overlap: float | None = None
+    tracking_gap_hartree: float | None = None
 
     @property
     def energy(self) -> float:
@@ -138,18 +152,23 @@ def _atomic_hessian(hessian: _Real) -> _Real:
     return hessian.reshape(natm, 3, natm, 3).transpose(0, 2, 1, 3)
 
 
-def _symmetric_analytic_hessian(hessian: _Real, state: str) -> _Real:
-    matrix = _matrix_hessian(hessian)
-    error = np.max(np.abs(matrix - matrix.T))
-    if error > 1e-5:
-        raise ElectronicConvergenceError(f"{state} analytic Hessian is asymmetric by {error:.3g} Hartree/bohr²")
-    return _atomic_hessian((matrix + matrix.T) * 0.5)
+def _analytic_hessian_asymmetry(hessian: _Real) -> float:
+    return float(np.max(np.abs(hessian - hessian.transpose(1, 0, 3, 2))))
+
+
+def _symmetric_analytic_hessian(hessian: _Real, state: str, *, asymmetry: float | None = None) -> _Real:
+    if asymmetry is None:
+        asymmetry = _analytic_hessian_asymmetry(hessian)
+    if asymmetry > 1e-5:
+        raise ElectronicConvergenceError(f"{state} analytic Hessian is asymmetric by {asymmetry:.3g} Hartree/bohr²")
+    return (hessian + hessian.transpose(1, 0, 3, 2)) * 0.5
 
 
 class _ElectronicSession:
     cache_size = _CACHE_SIZE
     quadrature_grid_response = False
     ground_hessian_route = "analytic_pyscf_rks"
+    optimization_backend = "cpu"
 
     def __init__(
         self, symbols: Sequence[str], coordinates: ArrayLike, settings: Settings, *,
@@ -168,15 +187,16 @@ class _ElectronicSession:
             masses_amu = molecule.atom_mass_list(isotope_avg=True)
         self.masses = _validated_masses(masses_amu, len(self.symbols)).copy()
         self.initial_coordinates = np.asarray(molecule.atom_coords(), dtype=float)
-        occupied = molecule.nelectron // 2
-        self.root_dimension = occupied * (molecule.nao_nr() - occupied)
+        occupied = self.initial_nocc = molecule.nelectron // 2
+        self.initial_nao = molecule.nao_nr()
+        self.root_dimension = occupied * (self.initial_nao - occupied)
         self.root_search_limit = self.root_dimension
         xc, _, dispersion = parse_dft(settings.xc)
         self.pure_hf = (
             dispersion is None and dft.libxc.xc_type(xc) == "HF"
             and dft.libxc.rsh_coeff(xc) == (0, 1, 0)
         )
-        self.settings = settings
+        self.requested_settings = self.settings = settings
         if self.pure_hf:
             self.settings = replace(
                 settings,
@@ -194,6 +214,25 @@ class _ElectronicSession:
         self.overlaps: list[float] = []
         self.gaps: list[float] = []
         self.visited_roots: set[int] = set()
+        self.character_rank_changes = 0
+        self.root_following = "isolated"
+        self.optimization_checkpoint = None
+
+    def configure_optimization(self, optimizer, checkpoint, resume, root_following, target):
+        if not isinstance(resume, (bool, np.bool_)):
+            raise ValueError("resume_optimization must be a boolean")
+        if resume and checkpoint is None:
+            raise ValueError("resume_optimization requires an optimization_checkpoint directory")
+        if root_following not in ("isolated", "character"):
+            raise ValueError("root_following must be isolated or character")
+        selected, reason = select_optimizer(optimizer, self.initial_coordinates)
+        self.optimizer, self.root_following = selected, root_following
+        self.optimizer_selection = {"requested": optimizer, "selected": selected, "reason": reason}
+        if checkpoint is not None:
+            self.optimization_checkpoint = OptimizationCheckpoint(
+                checkpoint, self, requested=optimizer, selected=selected, resume=resume,
+                root_following=root_following, target=target,
+            )
 
     def _remember(self, cache: OrderedDict, point):
         cache[point.coordinates.tobytes()] = point
@@ -201,7 +240,7 @@ class _ElectronicSession:
             cache.popitem(last=False)
         return point
 
-    def ground(self, coordinates: _Real, previous: _GroundPoint | None = None) -> _GroundPoint:
+    def ground(self, coordinates: _Real, previous: _GroundPoint | OrbitalSeed | None = None) -> _GroundPoint:
         key = coordinates.tobytes()
         known = self.ground_cache.get(key)
         if known is not None:
@@ -209,14 +248,18 @@ class _ElectronicSession:
             self.ground_cache_hits += 1
             return known
         molecule = build_molecule(self.symbols, coordinates, self.settings)
-        reference, seed = self._ground_reference(molecule, None if previous is None else previous.seed)
+        prior_seed = previous.seed if isinstance(previous, _GroundPoint) else previous
+        reference, seed, residual, attempts = self._ground_reference(molecule, prior_seed)
         force = self._ground_gradient(reference, coordinates.shape)
         self.ground_solves += 1
-        return self._remember(self.ground_cache, _GroundPoint(coordinates, seed, float(reference.e_tot), force, reference))
+        return self._remember(self.ground_cache, _GroundPoint(
+            coordinates, seed, float(reference.e_tot), force, reference, residual, attempts,
+        ))
 
     def _ground_reference(self, molecule, previous):
-        reference, _, _ = _solve_reference(molecule, self.settings, previous)
-        return reference, OrbitalSeed(molecule, reference.mo_coeff, molecule.nelectron // 2, self.settings)
+        reference, residual, attempts = _solve_reference(molecule, self.settings, previous)
+        seed = OrbitalSeed(molecule, reference.mo_coeff, molecule.nelectron // 2, self.settings)
+        return reference, seed, residual, attempts
 
     def _ground_gradient(self, reference, shape):
         gradient = reference.nuc_grad_method()
@@ -229,7 +272,8 @@ class _ElectronicSession:
         solver.max_cycle = self.settings.cphf_max_cycle
         size = len(point.coordinates)
         values = _checked_array(solver.kernel(), (size, size, 3, 3), "ground-state Hessian")
-        return _symmetric_analytic_hessian(values, "S0")
+        point.hessian_asymmetry = _analytic_hessian_asymmetry(values)
+        return _symmetric_analytic_hessian(values, "S0", asymmetry=point.hessian_asymmetry)
 
     def _calculate(self, coordinates: _Real, count: int, seed: OrbitalSeed | ElectronicPoint) -> ElectronicPoint:
         settings = replace(self.settings, nstates=count)
@@ -260,29 +304,123 @@ class _ElectronicSession:
     @staticmethod
     def _match(previous: _TrackedPoint, candidate: ElectronicPoint):
         """Match a new eigenvector against the phase carried by the previous point."""
+        reference = previous.point
+        return _ElectronicSession._match_amplitude(
+            reference.mol, reference.mo_coeff, reference.nocc,
+            previous.phase * reference.amplitudes[previous.root], candidate,
+        )
+
+    @staticmethod
+    def _match_amplitude(molecule, coefficients, nocc, amplitude, candidate):
         from pyscf import gto
 
-        reference = previous.point
-        cross = gto.intor_cross("int1e_ovlp", reference.mol, candidate.mol)
+        cross = gto.intor_cross("int1e_ovlp", molecule, candidate.mol)
         occupied, virtual = orbital_overlap_blocks(
-            reference.mo_coeff, candidate.mo_coeff, cross,
-            2 * (np.arange(reference.mo_coeff.shape[1]) < reference.nocc),
+            coefficients, candidate.mo_coeff, cross,
+            2 * (np.arange(coefficients.shape[1]) < nocc),
             2 * (np.arange(candidate.mo_coeff.shape[1]) < candidate.nocc),
         )
         multiple = len(candidate.excitation_energies_hartree) > 1
         return track_state(
-            previous.phase * reference.amplitudes[previous.root],
+            amplitude,
             candidate.amplitudes, occupied, virtual,
             candidate_energies_hartree=candidate.excitation_energies_hartree,
             minimum_margin=0.1 if multiple else 0,
             minimum_gap_hartree=_ROOT_GAP if multiple else 0,
         )
 
+    def restore_optimization_point(self, seed, stage, data):
+        coordinates = data["coordinates"]
+        molecule = build_molecule(self.symbols, coordinates, self.settings)
+        orbital_seed = OrbitalSeed(molecule, data["coeff"], self.initial_nocc, self.settings)
+        if stage.startswith("S0"):
+            point = self.ground(coordinates, orbital_seed)
+            from pyscf import gto
+
+            ao_metric = gto.intor_cross("int1e_ovlp", molecule, point.seed.mol)
+            occupied = data["coeff"][:, :self.initial_nocc].T @ ao_metric @ point.seed.mo_coeff[:, :self.initial_nocc]
+            if np.linalg.svd(occupied, compute_uv=False).min() < 0.99:
+                raise ElectronicConvergenceError(
+                    f"optimization checkpoint {stage} failed independent occupied-orbital reconstruction"
+                )
+        else:
+            seed_match = self._match_amplitude(
+                seed.point.mol, data["seed_coeff"], self.initial_nocc,
+                int(data["seed_phase"]) * data["seed_amplitude"], seed.point,
+            )
+            if not seed_match.index == int(data["seed_root"]) == seed.root:
+                raise StateTrackingError(f"optimization checkpoint {stage} has a different starting electronic state")
+            if stage != "S1" and seed_match.phase != seed.phase:
+                raise StateTrackingError(f"optimization checkpoint {stage} disagrees with the branch transition phase")
+            candidate = self._calculate(coordinates, int(data["root_count"]), orbital_seed)
+            match = self._match_amplitude(
+                molecule, data["coeff"], self.initial_nocc, int(data["phase"]) * data["amplitude"], candidate,
+            )
+            if match.index != int(data["root"]):
+                raise StateTrackingError(f"optimization checkpoint {stage} changed rank on same-geometry reconstruction")
+            if self.root_following == "isolated" and match.index != seed.root:
+                raise StateTrackingError(f"optimization checkpoint {stage} changes the isolated state's energy rank")
+            point = _TrackedPoint(coordinates, candidate, match.index, match.phase, tracking_overlap=match.overlap,
+                                  tracking_gap_hartree=match.gap_hartree)
+            if np.array_equal(seed.coordinates, coordinates):
+                # At identical geometry, raw eigenvector phases of the two
+                # independent solves may differ, but the physical sign may not.
+                recovered = self._match(replace(seed, phase=seed_match.phase), candidate)
+                if (recovered.index, recovered.phase) != (point.root, point.phase):
+                    raise StateTrackingError(f"optimization checkpoint {stage} disagrees with its signed starting state")
+        force = _gradient(point)
+        if abs(point.energy - float(data["energy"])) > 1e-8 or _maximum_motion(force - data["gradient"]) > 2e-7:
+            raise ElectronicConvergenceError(
+                f"optimization checkpoint {stage} failed independent energy/gradient reconstruction"
+            )
+        if isinstance(point, _TrackedPoint):
+            seed.phase = seed_match.phase
+            self._record_tracked(point)
+        return point
+
+    def _record_tracked(self, point):
+        if point.tracking_overlap is not None:
+            self.overlaps.append(point.tracking_overlap)
+        if point.tracking_gap_hartree is not None:
+            self.gaps.append(point.tracking_gap_hartree)
+        self.visited_roots.add(point.root)
+        return self._remember(self.tracked_cache, point)
+
     def isolated_point(self, coordinates: _Real, previous: _TrackedPoint) -> _TrackedPoint:
         return self.tracked(coordinates, previous, preserve_rank=True)
 
+    def character_point(self, coordinates: _Real, previous: _TrackedPoint) -> _TrackedPoint:
+        """Transport the state through qualified samples before accepting a trial."""
+        qualified = []
+
+        def follow(target, anchor):
+            motion = _maximum_motion(target - anchor.coordinates)
+            if motion > _CHARACTER_STEP_BOHR:
+                midpoint = follow((anchor.coordinates + target) / 2, anchor)
+                return follow(target, midpoint)
+            candidate = self.tracked(target, anchor, record=False)
+            if candidate.root != anchor.root and motion > _CHARACTER_RANK_CHECK_BOHR:
+                midpoint = follow((anchor.coordinates + target) / 2, anchor)
+                refined = follow(target, midpoint)
+                match = self._match(candidate, refined.point)
+                if candidate.root != refined.root or (match.index, match.phase) != (refined.root, refined.phase):
+                    raise StateTrackingError("rank change disagrees with subdivided state and phase transport")
+                return refined
+            qualified.append((anchor.root, candidate))
+            return candidate
+
+        point = follow(coordinates, previous)
+        # A failed path contributes neither an anchor for a later jump nor
+        # a successful rank change to the diagnostics.
+        for previous_root, candidate in qualified:
+            if previous_root != candidate.root:
+                self.character_rank_changes += 1
+            self._record_tracked(candidate)
+        return point
+
     def tracked(
         self, coordinates: _Real, previous: _TrackedPoint | None = None, *, preserve_rank: bool = False,
+        record: bool = True,
     ) -> _TrackedPoint:
         key = coordinates.tobytes()
         known = self.tracked_cache.get(key)
@@ -297,6 +435,8 @@ class _ElectronicSession:
                     raise StateTrackingError(
                         "independent paths to a cached geometry disagree on the target state or its phase"
                     )
+            if not record:
+                return known
             self.tracked_cache_hits += 1
             if key in self.tracked_cache:
                 self.tracked_cache.move_to_end(key)
@@ -329,17 +469,19 @@ class _ElectronicSession:
                         "Increase the requested root count to establish whether the state is isolated."
                     )
             count = min(self.root_search_limit, max(count + 2, 2 * count))
-        self.overlaps.append(match.overlap)
-        if match.gap_hartree is not None:
-            self.gaps.append(match.gap_hartree)
-        self.visited_roots.add(match.index)
-        point = _TrackedPoint(coordinates, candidate, match.index, match.phase)
-        return self._remember(self.tracked_cache, point)
+        point = _TrackedPoint(
+            coordinates, candidate, match.index, match.phase, tracking_overlap=match.overlap,
+            tracking_gap_hartree=match.gap_hartree,
+        )
+        return self._record_tracked(point) if record else point
 
     def evaluate(self, coordinates: ArrayLike) -> tuple[float, float, _Real]:
         values = _checked_array(coordinates, self.initial_coordinates.shape, "geometry in bohr").copy()
         candidates = tuple(self.tracked_cache.values()) + tuple(self.anchors)
         previous = min(candidates, key=lambda saved: float(np.sum((values - saved.coordinates) ** 2)))
+        if getattr(self, "root_following", "isolated") == "character":
+            point = self.character_point(values, previous)
+            return point.point.ground_energy_hartree, point.energy, point.dipole
         origin = previous.coordinates
         # Transport the target through nearby geometries when a scan jumps
         # farther than one tracking step from the nearest saved point.
@@ -617,7 +759,7 @@ def _inverse_hessian_guess(frame: _Real, initial_hessian: _Real) -> _Real:
     return np.eye(frame.shape[0]) + (modes * (1 / np.maximum(stiffness, floor) - 1)) @ modes.T
 
 
-def _optimize(evaluate, initial, masses: _Real, state: str, *, initial_hessian: _Real | None = None):
+def _optimize(evaluate, initial, masses: _Real, state: str, *, initial_hessian: _Real | None = None, save=None):
     """Projected Cartesian BFGS using direct energies and analytic gradients."""
     point = initial
     inverse_hessian = np.eye(point.coordinates.size)
@@ -628,10 +770,17 @@ def _optimize(evaluate, initial, masses: _Real, state: str, *, initial_hessian: 
         optimization_electronic_rejections=0,
         optimization_steepest_descent_restarts=0,
     )
+    label = "S0" if state == "S0" else "Tracked singlet"
     for cycle in range(121):
         raw_gradient = _gradient(point)
         maximum_gradient = _maximum_motion(raw_gradient)
+        report_progress(
+            f"{label} Cartesian step {cycle:3d}  |  E {point.energy: .10f} Eh  |  "
+            f"max |∇E| {maximum_gradient:.2e} Eh/bohr", level=2,
+        )
         if maximum_gradient <= 0.5 * _STATIONARY_TOLERANCE:
+            if save is not None:
+                save(point, True)
             return point, counts
         if cycle == 120:
             break
@@ -681,6 +830,8 @@ def _optimize(evaluate, initial, masses: _Real, state: str, *, initial_hessian: 
                 break
         if accepted is None:
             if maximum_gradient <= _STATIONARY_TOLERANCE:
+                if save is not None:
+                    save(point, True)
                 return point, counts
             _raise_repeated_reference_failure(rejected)
             detail = "" if last_error is None else f" Last electronic failure: {last_error}"
@@ -700,6 +851,8 @@ def _optimize(evaluate, initial, masses: _Real, state: str, *, initial_hessian: 
             ) / curvature
         point = candidate
         counts["bfgs_iterations"] += 1
+        if save is not None:
+            save(point, False)
     raise ElectronicConvergenceError(
         f"{state} geometry did not converge within 120 analytic-gradient iterations "
         f"(maximum gradient {maximum_gradient:.3g} Hartree/bohr)"
@@ -708,13 +861,50 @@ def _optimize(evaluate, initial, masses: _Real, state: str, *, initial_hessian: 
 
 def _find_minima(
     evaluate, raw_hessian, initial, masses: _Real, state: str, *,
-    qualify_stationary, initial_hessian: _Real | None = None,
+    qualify_stationary, initial_hessian: _Real | None = None, session: _ElectronicSession | None = None,
 ):
     checked = []
     optimization_counts = Counter()
+    optimizer = "cartesian" if session is None else session.optimizer
+    checkpoint = None if session is None else session.optimization_checkpoint
+    checkpoints_restored = {}
+    label = "S0" if state == "S0" else "Tracked singlet"
+    report_progress(f"{label} geometry optimization  |  {optimizer}")
 
-    def descend(seed, depth):
-        point, counts = _optimize(evaluate, seed, masses, state, initial_hessian=initial_hessian if depth == 0 else None)
+    def optimize(seed, stage, depth):
+        point = seed
+        save = None
+        if checkpoint is not None:
+            def save(candidate, converged):
+                checkpoint.save(stage, seed, candidate, _gradient(candidate), converged)
+
+            data = checkpoint.load(stage, seed)
+            if data is None:
+                save(point, False)
+            else:
+                point = session.restore_optimization_point(seed, stage, data)
+                if bool(data["optimizer_converged"]):
+                    maximum = _maximum_motion(_gradient(point))
+                    if maximum > _STATIONARY_TOLERANCE:
+                        raise ElectronicConvergenceError(
+                            f"{stage} checkpoint terminal geometry is not stationary ({maximum:.3g} Hartree/bohr)"
+                        )
+                    checkpoints_restored[stage] = "requalified_terminal_geometry"
+                    report_progress(f"Requalified terminal geometry from checkpoint {stage}", level=2)
+                    return point, {}
+                checkpoints_restored[stage] = "geometry_restart"
+                report_progress(f"Restored geometry checkpoint {stage}", level=2)
+        if optimizer == "geometric":
+            return optimize_geometric(
+                evaluate, point, _gradient, state,
+                stationary_tolerance=_STATIONARY_TOLERANCE, save=save,
+            )
+        return _optimize(
+            evaluate, point, masses, state, initial_hessian=initial_hessian if depth == 0 else None, save=save,
+        )
+
+    def descend(seed, stage, depth):
+        point, counts = optimize(seed, stage, depth)
         optimization_counts.update(counts)
         linear = _linear_candidate(point.coordinates, masses)
         if linear is not None:
@@ -726,6 +916,7 @@ def _find_minima(
             if residual < 2e-4:
                 return []
         checked.append(point)
+        report_progress(f"{label} stationary geometry found  |  checking stability and Hessian")
         # An unstable determinant can invalidate the curvature response
         # before the workflow otherwise gets a chance to retry the reference.
         qualify_stationary(point)
@@ -733,6 +924,7 @@ def _find_minima(
         frame = _cartesian_frame(point.coordinates)
         eigenvalues, directions = np.linalg.eigh(frame.T @ _matrix_hessian(hessian) @ frame)
         if eigenvalues[0] > 1e-8:
+            report_progress(f"{label} minimum qualified  |  E {point.energy: .10f} Eh")
             return [(point, hessian)]
         if eigenvalues[0] >= -1e-7:
             raise ElectronicConvergenceError(
@@ -744,7 +936,15 @@ def _find_minima(
         # Follow both signs of the most negative internal mode. A broken
         # symmetry can yield distinct local minima from the same saddle.
         direction = (frame @ directions[:, 0]).reshape(point.coordinates.shape)
+        report_progress(f"{label} saddle detected  |  following both signs of the unstable mode")
         direction /= _maximum_motion(direction)
+        if checkpoint is not None:
+            # Labels of persistent branches must survive an arbitrary sign
+            # flip of the same Cartesian eigenvector on reconstruction.
+            components = direction.ravel()
+            first = np.flatnonzero(np.abs(components) > 1e-8)[0]
+            if components[first] < 0:
+                direction = -direction
         minima = []
         for sign in (-1, 1):
             last_error = None
@@ -758,7 +958,8 @@ def _find_minima(
                     rejected.append(error)
                     continue
                 if branch.energy < point.energy - 2e-10:
-                    minima.extend(descend(branch, depth + 1))
+                    suffix = "minus" if sign < 0 else "plus"
+                    minima.extend(descend(branch, f"{stage}_{suffix}", depth + 1))
                     break
                 rejected.append(None)
             else:
@@ -769,32 +970,47 @@ def _find_minima(
                 )
         return minima
 
-    minima = descend(initial, 0)
+    minima = descend(initial, state, 0)
     if not minima:
         raise ElectronicConvergenceError(f"{state} search did not locate a checked local minimum")
     minima.sort(key=lambda item: item[0].energy)
     return minima, {
         "checked_stationary_geometries": len(checked),
         "local_minima_found": len(minima),
-        "inverse_hessian_initialization": "identity" if initial_hessian is None else "ground_state_hessian",
+        "inverse_hessian_initialization": (
+            "geometric_internal_coordinate_guess" if optimizer == "geometric"
+            else "identity" if initial_hessian is None else "ground_state_hessian"
+        ),
+        **({} if session is None else {"optimizer": session.optimizer_selection}),
+        **({} if checkpoint is None else {
+            "checkpoint": {
+                "directory": str(checkpoint.folder),
+                "restart_kind": "geometry_and_electronic_anchor",
+                "restored_stages": checkpoints_restored,
+                "in_progress_record": "last_accepted_geometry",
+            },
+        }),
         **optimization_counts,
     }
 
 
 def _prepare_ground(session: _ElectronicSession):
+    report_progress("Solving the initial ground-state reference")
     initial = session.ground(session.initial_coordinates)
     return _find_minima(
         session.ground, session.ground_hessian, initial, session.masses, "S0",
-        qualify_stationary=session.ground_stability,
+        qualify_stationary=session.ground_stability, session=session,
     )
 
 
 def optimize_ground(
     symbols: Sequence[str], coordinates_bohr: ArrayLike, settings: Settings, *,
-    masses_amu: ArrayLike | None = None,
+    masses_amu: ArrayLike | None = None, optimizer: str = "auto",
+    optimization_checkpoint: str | PathLike | None = None, resume_optimization: bool = False,
 ) -> _Real:
     """Find and verify a stable closed-shell S0 local minimum from a starting geometry."""
     session = _ElectronicSession(symbols, coordinates_bohr, settings, masses_amu=masses_amu)
+    session.configure_optimization(optimizer, optimization_checkpoint, resume_optimization, "isolated", None)
     minima, _ = _prepare_ground(session)
     return minima[0][0].coordinates.copy()
 
@@ -802,6 +1018,8 @@ def optimize_ground(
 def prepare_electronic(
     symbols: Sequence[str], coordinates_bohr: ArrayLike, settings: Settings, *, target_index: int,
     direct_dipole: bool = False, masses_amu: ArrayLike | None = None,
+    optimizer: str = "auto", optimization_checkpoint: str | PathLike | None = None,
+    resume_optimization: bool = False, root_following: str = "isolated",
 ) -> ElectronicPreparation:
     """Relax S0 and the singlet chosen by zero-based root index at the S0 minimum.
 
@@ -812,26 +1030,40 @@ def prepare_electronic(
     the signed transition dipole slope. An ambiguous target, unresolved
     stationary point, or poorly matched vibrational subspaces stops preparation.
     Set ``direct_dipole`` when the nuclear solver uses the sampled dipole field.
+    The optional checkpoint directory stores separate stage and branch
+    geometries and signed electronic anchors for a geometry restart.
+    Character following allows a qualified energy-rank change along the
+    optimization path. Local derivatives still require an isolated root.
     """
     return _prepare_electronic(
         _ElectronicSession(symbols, coordinates_bohr, settings, masses_amu=masses_amu),
         target_index=target_index, direct_dipole=direct_dipole,
+        optimizer=optimizer, optimization_checkpoint=optimization_checkpoint,
+        resume_optimization=resume_optimization, root_following=root_following,
     )
 
 
-def _prepare_electronic(session, *, target_index, direct_dipole):
+def _prepare_electronic(
+    session, *, target_index, direct_dipole, optimizer="auto", optimization_checkpoint=None,
+    resume_optimization=False, root_following="isolated",
+):
     if isinstance(target_index, (bool, np.bool_)) or not isinstance(target_index, Integral):
         raise ValueError("target_index must be a zero-based integer")
     if not 0 <= target_index < session.root_dimension:
         raise ValueError(f"target index {target_index} is outside this basis's {session.root_dimension} singlet TDA pairs")
+    session.configure_optimization(
+        optimizer, optimization_checkpoint, resume_optimization, root_following, int(target_index),
+    )
     grounds, ground_diagnostics = _prepare_ground(session)
     ground, ground_hessian = grounds[0]
+    report_progress(f"Tracking the singlet selected as S{target_index + 1} at the S0 minimum")
     tracker = session.start_tracking(ground, int(target_index))
     if abs(tracker.point.ground_energy_hartree - ground.energy) > 1e-8:
         raise ElectronicConvergenceError("the S0 and TDA preprocessing converged to different ground references")
+    evaluate_trial = session.character_point if root_following == "character" else session.isolated_point
     exciteds, excited_diagnostics = _find_minima(
-        session.isolated_point, session.excited_hessian, tracker, session.masses, "S1",
-        qualify_stationary=session.excited_stability, initial_hessian=ground_hessian,
+        evaluate_trial, session.excited_hessian, tracker, session.masses, "S1",
+        qualify_stationary=session.excited_stability, initial_hessian=ground_hessian, session=session,
     )
     excited, excited_hessian = exciteds[0]
     session.anchors.extend(point for point, _ in exciteds)
@@ -851,6 +1083,7 @@ def _prepare_electronic(session, *, target_index, direct_dipole):
     except ValueError as error:
         raise ElectronicConvergenceError(f"the two stationary minima do not qualify for an AH model: {error}") from error
     aligned_excited = excited.coordinates @ model.excited_alignment_rotation + model.excited_alignment_translation_bohr
+    aligned_excited_dipole = excited.dipole @ model.excited_alignment_rotation
     if _maximum_motion(aligned_excited - excited.coordinates) > 1e-8:
         aligned_point = session.isolated_point(aligned_excited, excited)
         if abs(aligned_point.energy - excited.energy) > 1e-7:
@@ -861,6 +1094,7 @@ def _prepare_electronic(session, *, target_index, direct_dipole):
         dipole_diagnostics = {"route": "direct_coordinate_dependent"}
     else:
         modes = model.ground_cartesian_mode_derivatives_au
+        report_progress("Evaluating transition-dipole derivatives")
         derivatives, dipole_diagnostics = session.dipole_derivatives(tracker, modes)
         dipole_diagnostics["zero_point_linearity"] = _check_ht_zero_point(
             session, tracker, modes, model.ground_frequencies_hartree, derivatives,
@@ -873,8 +1107,21 @@ def _prepare_electronic(session, *, target_index, direct_dipole):
         dipole_derivatives_au=derivatives,
         evaluate=session.evaluate,
         diagnostics={
+            **_pcm_settings(tracker.point),
             "ground_optimization": ground_diagnostics,
             "excited_optimization": excited_diagnostics,
+            "electronic_states": {
+                "at_ground_minimum": {
+                    **_singlet_root_properties(tracker.point, tracker.root, tracker.dipole),
+                    "ground_state_gradient_hartree_per_bohr": ground.gradient.tolist(),
+                },
+                "at_excited_minimum": {
+                    **_singlet_root_properties(excited.point, excited.root, aligned_excited_dipole),
+                    "target_state_gradient_hartree_per_bohr": (
+                        excited.total_gradient() @ model.excited_alignment_rotation
+                    ).tolist(),
+                },
+            },
             "electronic_relaxation": electronic_relaxation_properties(
                 ground_at_ground_hartree=ground.energy,
                 ground_at_excited_hartree=excited.point.ground_energy_hartree,
@@ -886,7 +1133,7 @@ def _prepare_electronic(session, *, target_index, direct_dipole):
             "harmonic_reference": harmonic_model_properties(
                 model, dipole_derivatives_au=derivatives,
                 transition_dipole_at_ground_au=tracker.dipole,
-                direct_transition_dipole_at_excited_au=excited.dipole @ model.excited_alignment_rotation,
+                direct_transition_dipole_at_excited_au=aligned_excited_dipole,
             ),
             "ground_hessian": {"route": session.ground_hessian_route,
                                "quadrature_grid_response": session.quadrature_grid_response},
@@ -900,6 +1147,17 @@ def _prepare_electronic(session, *, target_index, direct_dipole):
             "ground_cache_hits": session.ground_cache_hits,
             "tracked_cache_hits": session.tracked_cache_hits,
             "tracked_root_indices": sorted(session.visited_roots),
+            "root_following": {
+                "mode": root_following,
+                "ground_anchor_root_index": tracker.root,
+                "excited_minimum_root_index": excited.root,
+                **({} if root_following == "isolated" else {
+                    "qualified_rank_changes_this_session": session.character_rank_changes,
+                    "different_rank_at_excited_minimum": tracker.root != excited.root,
+                    "maximum_tracking_step_bohr": _CHARACTER_STEP_BOHR,
+                    "rank_change_check_spacing_bohr": _CHARACTER_RANK_CHECK_BOHR,
+                }),
+            },
             "minimum_tracking_overlap": min(session.overlaps, default=None),
             "minimum_tracking_gap_hartree": min(session.gaps, default=None),
             "minimum_ground_gradient_max_hartree_per_bohr": _maximum_motion(ground.gradient),
@@ -917,4 +1175,7 @@ def _prepare_electronic(session, *, target_index, direct_dipole):
         alternate_ground_coordinates_bohr=tuple(
             _align(point.coordinates, ground.coordinates, session.masses) for point, _ in grounds[1:]
         ),
+        masses_amu=session.masses.copy(),
+        settings=session.settings,
+        transition_dipole_at_excited_au=aligned_excited_dipole,
     )

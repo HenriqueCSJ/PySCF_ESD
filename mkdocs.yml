@@ -19,6 +19,7 @@ nav:
     - GPU calculations: gpu.md
     - Phosphorescence and open shell: phosphorescence.md
     - Nonradiative energy corrections: nonradiative-energy-corrections.md
+    - Antenna-effect kinetics: antenna-kinetics.md
     - Prepared data and nuclear models: prepared-data.md
   - Results and interpretation:
     - Physical quantities and files: numerical-results.md

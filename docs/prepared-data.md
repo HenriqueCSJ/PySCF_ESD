@@ -4,6 +4,31 @@ Prepared APIs let you recompute nuclear spectra from completed electronic calcul
 
 Start with [the molecular workflow](api.md#end-to-end-workflow) when electronic calculations should be launched automatically. Use [the API reference](api-reference.md) for signatures and defaults.
 
+## Save and replay a harmonic model
+
+Pass `harmonic_archive="model.npz"` to `run_vibronic` or `pyscf.esd.run` to save the harmonic inputs as soon as electronic preparation succeeds. The destination directory must already exist. Each completed write atomically replaces the archive. The archive survives an incomplete vibrational calculation or a failure in subsequent automatic anharmonic screening. An electronic retry can produce a newer archive, so check the recorded method, state and attempts when inspecting it after a failed run.
+
+```sh
+pyscf-esd molecule.xyz --model ah --harmonic-archive model.npz --output first-run.esd
+pyscf-esd --replay model.npz --temperature 298.15 --coverage 0.999 --output thermal.esd
+```
+
+Use the base package and NumPy for replay. Change the direction, temperature, coverage or vibrational basis budget without running electronic calculations. CLI replay can also change the Gaussian broadening of its exported profile. The archive contains the mass-dependent frequencies and signed normal-coordinate map, so replay uses the isotope masses of the original model.
+
+```python
+from pyscf_esd import load_harmonic_model, run_harmonic_archive
+
+archive = load_harmonic_model("model.npz")
+print(archive.metadata["electronic_method"])
+result = run_harmonic_archive("model.npz", process="emission", temperature_kelvin=298.15)
+# Reuse the loaded model for another nuclear calculation.
+cold = archive.run(process="emission", temperature_kelvin=0)
+```
+
+The archive stores real numeric arrays and UTF-8 JSON metadata in one NPZ file. The header records the schema, units, phase and frame conventions, and exporter versions. A workflow-generated archive also records the available backend distribution versions, settings, state, effective masses and electronic qualification evidence. Prepared replay applies the usual population, dipole and photon-moment coverage checks.
+
+For `model="auto"`, the archive captures the harmonic reference immediately before direct electronic screening. If the diatomic route prepares a coordinate-dependent dipole for that screening, harmonic replay uses the constant transition dipole at the ground minimum. For `model="vg"`, replay uses the equal-curvature displaced excited surface and reports it as VG. Electronic optimization and anharmonic sampling require separate data and execution.
+
 ## Choose the representation
 
 - Two stationary minima with Hessians, total energies and a dipole expansion define an AH model. Use `adiabatic_hessian` and `run_prepared_ah`.
@@ -68,6 +93,8 @@ def spectra_from_endpoints(
 `dipole0` has shape `(3,)` in e·bohr. `cartesian_dipole_derivative0[a, x, d]` has shape `(n_atoms, 3, 3)` in e and is evaluated at the ground minimum in the same electronic phase. Each Hessian has PySCF shape `(n_atoms, n_atoms, 3, 3)` in Hartree/bohr². Each gradient has shape `(n_atoms, 3)` in Hartree/bohr. Replace the method description with the actual source recipe.
 
 Pass `dipole_derivatives_au=None` for a Condon model. A calculated dipole at the other endpoint can be retained for an independent comparison with the linear expansion evaluated there. `run_prepared_ah` records that the electronic validation is supplied by the caller. The caller establishes electronic convergence, state identity and common phase. The function checks the adaptive nuclear coverage and returns `WorkflowIncomplete` if it misses the requested target.
+
+Call `save_harmonic_model(path, parameters, dipole0, electronic_method=..., dipole_derivatives_au=...)` to save these same prepared arrays. The optional `metadata` mapping can record `atom_symbols`, `atom_masses_amu`, the aligned `ground_coordinates_bohr` and `excited_coordinates_bohr`, and source-specific qualification details. Supply `emission_transition_dipole_au` and optional `emission_dipole_derivatives_au` when using a separate expansion about the excited origin. Its vector components use the same aligned Cartesian frame and its derivative rows follow the signed excited modes. With only a ground expansion, replay shifts the dipole to the excited origin and transforms its derivatives with the Duschinsky matrix for emission.
 
 ## A complete synthetic harmonic calculation
 

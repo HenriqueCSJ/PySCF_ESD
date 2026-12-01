@@ -1,6 +1,6 @@
 """Molecular Breit–Pauli SOMF state interaction from restricted PySCF DFT/TDA."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from numbers import Integral, Real
 
@@ -53,10 +53,14 @@ class PySCFTDASOC:
     ) -> PhosphorescenceResult:
         """Return electronic phosphorescence for a retained zero-based TDA root."""
         start = self._triplet_start(triplet_root)
-        return spin_orbit_phosphorescence(
+        result = spin_orbit_phosphorescence(
             self.spin_free_energies_hartree, self.spin_orbit_hartree, self.dipole_operator_au,
             ground_index=0, triplet_indices=(start, start + 1, start + 2),
             temperature_kelvin=temperature_kelvin,
+        )
+        return replace(
+            result, native_triplet_root_index=int(triplet_root),
+            retained_singlet_root_indices=self.singlet_roots, retained_triplet_root_indices=self.triplet_roots,
         )
 
     def reverse_isc_soc(self, triplet_root: int = 0, *, triplet_phase: int = 1) -> GroundTripletSOC:

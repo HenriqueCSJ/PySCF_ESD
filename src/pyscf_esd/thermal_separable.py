@@ -18,7 +18,10 @@ from .anharmonic import (
 from .anharmonic_dvr import DVRResult
 from .anharmonic_sampling import PhasedRotorDipole
 from .harmonic import _KB_HARTREE_PER_K, _amplitude_array, _fc_parameters, _real_array
-from .spectral_properties import HARTREE_TO_WAVENUMBER
+from .spectral_properties import (
+    HARTREE_TO_WAVENUMBER, _EINSTEIN_A_FACTOR, _HARTREE_TO_JOULE, _energy_units,
+    _lifetime_s, _photon_energy_units,
+)
 
 _FloatVector = NDArray[np.float64]
 _Process = Literal["absorption", "emission"]
@@ -34,6 +37,8 @@ class ThermalSeparableSpectrum:
     by the relevant oscillator-strength or spontaneous-emission constant for
     physical units. Negative grid coordinates can hold Gaussian tails from
     transitions with positive photon energies.
+    An optional emission power density already includes the vacuum rate
+    prefactor and photon energy in joules before broadening.
     """
 
     wavenumber_cm_inverse: _FloatVector
@@ -52,6 +57,89 @@ class ThermalSeparableSpectrum:
     auxiliary_sigma_cm_inverse: float
     negative_weight_grid_fraction: float
     dipole_strength_density_per_cm_inverse: _FloatVector | None = None
+    model_used: str = "thermal_separable_spectrum"
+    positive_photon_dipole_strength_au2: float | None = None
+    vacuum_radiant_power_density_w_per_cm_inverse: _FloatVector | None = None
+
+    @property
+    def physical_properties(self) -> dict:
+        """Profile diagnostics and absolute integrals for the represented thermal population."""
+        emission = self.process == "emission"
+        exponent = 3 if emission else 1
+        scale = _EINSTEIN_A_FACTOR if emission else 2 / 3
+        axis = self.wavenumber_cm_inverse
+        density = self.photon_weighted_density_per_cm_inverse
+        total = self.positive_photon_weighted_strength
+        centroid = self.centroid_cm_inverse
+        peak = None
+        index = int(np.argmax(density))
+        if total > 0 and density[index] > 0:
+            peak = {
+                "position": _photon_energy_units(float(axis[index]) / HARTREE_TO_WAVENUMBER),
+                "photon_weighted_density_per_cm_inverse": float(density[index]),
+                "absolute_density_per_cm_inverse": _scaled_strength(float(density[index]), scale),
+                "absolute_density_numerator": "s^-1" if emission else "oscillator strength",
+            }
+        report = {
+            "model_used": self.model_used,
+            "process": self.process,
+            "temperature_kelvin": self.temperature_kelvin,
+            "line_scope": "Gaussian-broadened positive-photon profile on a signed wavenumber grid. "
+                          "The peak is the sampled profile maximum. Individual vibrational assignments "
+                          "are unavailable from this representation.",
+            "origin_00_energy": _photon_energy_units(self.origin_00_cm_inverse / HARTREE_TO_WAVENUMBER),
+            "pre_broadening_centroid_energy": (
+                _photon_energy_units(centroid / HARTREE_TO_WAVENUMBER) if centroid is not None else None
+            ),
+            "gaussian_grid": {
+                "points": int(axis.size),
+                "minimum_cm_inverse": float(axis[0]),
+                "maximum_cm_inverse": float(axis[-1]),
+                "step_cm_inverse": self.step_cm_inverse,
+                "kernel_fwhm": _energy_units(self.fwhm_cm_inverse / HARTREE_TO_WAVENUMBER),
+                "peak": peak,
+                "has_dipole_strength_density": self.dipole_strength_density_per_cm_inverse is not None,
+            },
+            "coverage": {
+                "initial_population_fraction": self.initial_population_coverage,
+                "final_dipole_strength_fraction": self.final_dipole_strength_coverage,
+                "grid_tail_probability_bound": self.tail_probability_bound,
+                "auxiliary_cutoff_sigma_cm_inverse": self.auxiliary_sigma_cm_inverse,
+                "negative_weight_grid_fraction": self.negative_weight_grid_fraction,
+            },
+            "signed_dipole_strength_au2": self.signed_dipole_strength_au2,
+            "positive_photon_dipole_strength_au2": self.positive_photon_dipole_strength_au2,
+            "positive_photon_weighted_strength": total,
+            "positive_photon_weighted_strength_units": f"(e bohr)^2 hartree^{exponent}",
+            "strength_scope": "The signed-domain dipole sum includes transitions of either energy sign. "
+                              "The positive-photon observables use E > 0 before final Gaussian broadening. "
+                              "The retained populations are used at their original weights. A null unweighted "
+                              "positive-photon dipole sum means the solver did not retain that separate integral.",
+        }
+        absolute = _scaled_strength(total, scale)
+        if emission:
+            power = None
+            if total == 0:
+                power = 0.0
+            elif centroid is not None:
+                mean_energy = centroid / HARTREE_TO_WAVENUMBER
+                power = _scaled_strength(total, (_EINSTEIN_A_FACTOR * _HARTREE_TO_JOULE) * mean_energy)
+            report.update(
+                vacuum_radiative_rate_s_inverse=absolute,
+                vacuum_radiative_lifetime_s=None if absolute is None else _lifetime_s(absolute),
+                vacuum_radiant_power_w_per_excited_molecule=power,
+                radiant_power_definition="Population-weighted vacuum photon rate times the "
+                                         "pre-broadening mean emitted photon energy in joules.",
+            )
+        else:
+            report["population_weighted_oscillator_strength_sum"] = absolute
+        return report
+
+
+def _scaled_strength(strength: float, factor: float) -> float | None:
+    """Convert a nonnegative moment while preserving exact zero and flagging range loss."""
+    value = float(strength) * factor
+    return value if isfinite(value) and (value > 0 or strength == 0) else None
 
 
 @dataclass(frozen=True)
@@ -367,8 +455,14 @@ def _fft_grid(
 ) -> _FloatVector:
     # Allow the entire physical Gaussian to decay at the spectral boundaries.
     pad = 10 * sigma + 2 * step
-    lower = int(np.floor((limits[0] - pad) / step))
-    upper = int(np.ceil((limits[1] + pad) / step))
+    scaled_lower = (limits[0] - pad) / step
+    scaled_upper = (limits[1] + pad) / step
+    if not isfinite(scaled_lower) or not isfinite(scaled_upper):
+        raise ValueError("the wavenumber grid exceeds the numerical range")
+    if max(abs(scaled_lower), abs(scaled_upper)) >= 2**52:
+        raise ValueError("the wavenumber grid spacing exceeds the available numerical precision")
+    lower = int(np.floor(scaled_lower))
+    upper = int(np.ceil(scaled_upper))
     count = 2 ** ((upper - lower).bit_length())
     if count > max_grid_points:
         raise ValueError(f"the requested spectrum requires {count} grid points, exceeding max_grid_points")
@@ -397,9 +491,8 @@ def _binned_active_transform(
     return np.fft.rfft(histogram)
 
 
-def _broaden_harmonic_sticks(axis, energy, weight, sigma, dipole_strength):
-    density = np.zeros_like(axis, dtype=float)
-    dipole_density = None if dipole_strength is None else np.zeros_like(axis, dtype=float)
+def _broaden_finite_support(axis, energy, weights, sigma):
+    densities = np.zeros((len(weights), len(axis)))
     normalizer = 1 / (sigma * sqrt(2 * pi))
     # The Gaussian tails beyond the FFT grid's ten-sigma padding are negligible.
     lower = np.searchsorted(axis, energy - 10 * sigma)
@@ -407,10 +500,8 @@ def _broaden_harmonic_sticks(axis, energy, weight, sigma, dipole_strength):
     for i, (first, last) in enumerate(zip(lower, upper, strict=True)):
         local = slice(first, last)
         gaussian = normalizer * np.exp(-0.5 * ((axis[local] - energy[i]) / sigma)**2)
-        density[local] += weight[i] * gaussian
-        if dipole_density is not None:
-            dipole_density[local] += dipole_strength[i] * gaussian
-    return density, dipole_density
+        densities[:, local] += weights[:, i, None] * gaussian
+    return densities
 
 
 def _smoothed_weighted_bins(
@@ -433,12 +524,21 @@ def _smoothed_weighted_bins(
         return (axis * zeroth + first) / HARTREE_TO_WAVENUMBER
     second = np.fft.irfft(derivative**2 * smooth, n=count)
     third = np.fft.irfft(derivative**3 * smooth, n=count)
+    if exponent == 3:
+        return (
+            (axis**3 + 3 * axis * variance) * zeroth
+            + (3 * axis**2 + 3 * variance) * first
+            + 3 * axis * second
+            + third
+        ) / HARTREE_TO_WAVENUMBER**3
+    fourth = np.fft.irfft(derivative**4 * smooth, n=count)
     return (
-        (axis**3 + 3 * axis * variance) * zeroth
-        + (3 * axis**2 + 3 * variance) * first
-        + 3 * axis * second
-        + third
-    ) / HARTREE_TO_WAVENUMBER**3
+        (axis**4 + 6 * axis**2 * variance + 3 * variance**2) * zeroth
+        + (4 * axis**3 + 12 * axis * variance) * first
+        + (6 * axis**2 + 6 * variance) * second
+        + 4 * axis * third
+        + fourth
+    ) / HARTREE_TO_WAVENUMBER**4
 
 
 def _cutoff_leakage_bounds(transform, frequencies, axis, step, auxiliary_sigma, exponent):
@@ -455,11 +555,17 @@ def _cutoff_leakage_bounds(transform, frequencies, axis, step, auxiliary_sigma, 
     return dipole_bound * energy_factor, dipole_bound
 
 
-def _thermal_settings(process, temperature_kelvin, fwhm_cm_inverse, step_cm_inverse, tail_tolerance, max_grid_points):
+def _thermal_direction(process, temperature_kelvin):
     if process not in ("absorption", "emission"):
         raise ValueError("process must be absorption or emission")
     if not isfinite(temperature_kelvin) or temperature_kelvin < 0:
         raise ValueError("temperature_kelvin must be finite and nonnegative")
+    sign = -1 if process == "emission" else 1
+    return sign, _KB_HARTREE_PER_K * temperature_kelvin
+
+
+def _thermal_settings(process, temperature_kelvin, fwhm_cm_inverse, step_cm_inverse, tail_tolerance, max_grid_points):
+    sign, thermal_energy = _thermal_direction(process, temperature_kelvin)
     if not isfinite(fwhm_cm_inverse) or fwhm_cm_inverse <= 0:
         raise ValueError("fwhm_cm_inverse must be finite and positive")
     if not isfinite(tail_tolerance) or not 0 < tail_tolerance < 1:
@@ -471,8 +577,7 @@ def _thermal_settings(process, temperature_kelvin, fwhm_cm_inverse, step_cm_inve
     step = fwhm_cm_inverse / 80 if step_cm_inverse is None else step_cm_inverse
     if not isfinite(step) or not 0 < 2 * step < sigma:
         raise ValueError("step_cm_inverse must be positive and smaller than half the physical Gaussian sigma")
-    sign = -1 if process == "emission" else 1
-    return sign, _KB_HARTREE_PER_K * temperature_kelvin, sigma, step
+    return sign, thermal_energy, sigma, step
 
 
 def thermal_separable_spectrum(
@@ -527,18 +632,22 @@ def thermal_separable_spectrum(
         energy, strength, harmonic, origin, population, closure, process=process,
         temperature_kelvin=temperature_kelvin, fwhm_cm_inverse=fwhm_cm_inverse, sigma=sigma, step=step,
         tail_tolerance=tail_tolerance, max_grid_points=max_grid_points, upper_photon_bound=upper_photon_bound,
+        model_used="thermal_separable_spectrum",
     )
 
 
 def _thermal_profile(
     energy, strength, harmonic, origin, population, closure, *, process, temperature_kelvin, fwhm_cm_inverse,
-    sigma, step, tail_tolerance, max_grid_points, include_dipole_strength_density=False, upper_photon_bound=None,
+    sigma, step, tail_tolerance, max_grid_points, model_used, include_dipole_strength_density=False,
+    upper_photon_bound=None, include_radiant_power_density=False,
 ):
     auxiliary_sigma = 2 * step
     signed_strength = float(strength.sum())
     exponent = 3 if process == "emission" else 1
     negative_fraction = 0.0
     dipole_transform = None
+    power = None
+    power_scale = _EINSTEIN_A_FACTOR * _HARTREE_TO_JOULE
     no_positive_photons = upper_photon_bound is not None and upper_photon_bound <= 0
     if harmonic is None or not harmonic.energy.size or signed_strength == 0 or no_positive_photons:
         positive = (energy > 0) & (strength > 0)
@@ -546,6 +655,7 @@ def _thermal_profile(
             positive[:] = False
         energy = energy[positive]
         positive_strength = strength[positive]
+        dipole_total = float(positive_strength.sum())
         weight = positive_strength * (energy / HARTREE_TO_WAVENUMBER)**exponent
         total = float(weight.sum())
         centroid = None if total == 0 else float(weight @ energy / total)
@@ -553,6 +663,11 @@ def _thermal_profile(
         if include_dipole_strength_density and np.any(positive_strength):
             dipole_limits = _finite_tail_limits(energy, positive_strength, tail_tolerance)
             limits = min(limits[0], dipole_limits[0]), max(limits[1], dipole_limits[1])
+        if include_radiant_power_density:
+            power = power_scale * weight * (energy / HARTREE_TO_WAVENUMBER)
+            if np.any(power):
+                power_limits = _finite_tail_limits(energy, power, tail_tolerance)
+                limits = min(limits[0], power_limits[0]), max(limits[1], power_limits[1])
         axis = _fft_grid(limits, step, sigma, int(max_grid_points))
         if harmonic is not None:
             transform = _binned_active_transform(energy, weight, axis[0], step, len(axis))
@@ -603,11 +718,32 @@ def _thermal_profile(
                 "the thermal FFT cannot resolve the positive photon-energy cutoff at this mesh; "
                 "reduce step_cm_inverse or use assigned transition lines"
             )
+        if include_radiant_power_density:
+            power_bins = _smoothed_weighted_bins(transform, frequencies, axis, auxiliary_sigma, 4)
+            power_bins[~supported_bins] = 0
+            power_positive = np.maximum(power_bins, 0)
+            power_total = float(power_positive.sum())
+            power_leakage, _ = _cutoff_leakage_bounds(transform, frequencies, axis, step, auxiliary_sigma, 4)
+            if (not isfinite(power_total) or power_total == 0
+                    or -float(power_bins[power_bins < 0].sum()) > tolerance * power_total
+                    or power_leakage > tolerance * power_total):
+                raise ValueError("the thermal FFT cannot resolve radiant power at this mesh; reduce step_cm_inverse")
+            power = power_scale * power_positive
         centroid = None if total == 0 else float(weight @ axis / total)
         transform = np.fft.rfft(weight)
     if harmonic is None:
-        dipole_strength = positive_strength if include_dipole_strength_density else None
-        density, dipole_density = _broaden_harmonic_sticks(axis, energy, weight, sigma, dipole_strength)
+        densities = _broaden_finite_support(
+            axis, energy,
+            np.stack([
+                weight,
+                *([positive_strength] if include_dipole_strength_density else []),
+                *([power] if power is not None else []),
+            ]),
+            sigma,
+        )
+        density = densities[0]
+        dipole_density = densities[1] if include_dipole_strength_density else None
+        power_density = densities[-1] if power is not None else None
     else:
         frequencies = 2 * np.pi * np.fft.rfftfreq(len(axis), d=step)
         gaussian = np.exp(-0.5 * frequencies**2 * (sigma**2 - auxiliary_sigma**2))
@@ -616,11 +752,51 @@ def _thermal_profile(
         dipole_density = None if dipole_transform is None else np.maximum(
             np.fft.irfft(dipole_transform * gaussian, n=len(axis)) / step, 0,
         )
+        power_transform = None
+        if power is not None:
+            if auxiliary_sigma > 0:
+                power_transform = np.fft.rfft(power)
+            else:
+                power_transform = _binned_active_transform(energy, power, axis[0], step, len(axis))
+        power_density = None if power_transform is None else np.maximum(
+            np.fft.irfft(power_transform * gaussian, n=len(axis)) / step, 0,
+        )
+    if (not isfinite(signed_strength) or not isfinite(total)
+            or any(not np.isfinite(array).all() for array in (density, dipole_density, power_density) if array is not None)):
+        raise ValueError("the harmonic profile exceeds the numerical range")
     return ThermalSeparableSpectrum(
         axis, np.maximum(density, 0), fwhm_cm_inverse, step, temperature_kelvin, process,
         population, closure, signed_strength, total, centroid, origin, tail_tolerance, auxiliary_sigma, negative_fraction,
-        dipole_density,
+        dipole_density, model_used, dipole_total, power_density,
     )
+
+
+def _absolute_harmonic_characteristic(
+    initial_frequencies_hartree, final_frequencies_hartree, transition_dipole_au,
+    dipole_derivatives_au, rotation, shift_au, thermal_energy, sign,
+):
+    """Return the normalized FC/HT trace and its absolute thermal dipole closure."""
+    dipole = _amplitude_array(transition_dipole_au, "transition_dipole_au")
+    if dipole.shape != (3,):
+        raise ValueError("transition_dipole_au must have three Cartesian components")
+    derivatives = None
+    if dipole_derivatives_au is not None:
+        derivatives = _amplitude_array(dipole_derivatives_au, "dipole_derivatives_au")
+        if derivatives.shape != (np.size(initial_frequencies_hartree), 3):
+            raise ValueError("dipole_derivatives_au must have shape (n_modes, 3)")
+    if np.iscomplexobj(dipole) or np.iscomplexobj(derivatives):
+        # FC and coordinate overlaps are real. The squared complex moment
+        # is the sum of independent real and imaginary Cartesian strengths.
+        # The Fourier phase in each generating function is left intact.
+        dipole = np.concatenate((dipole.real, dipole.imag))
+        if derivatives is not None:
+            derivatives = np.concatenate((derivatives.real, derivatives.imag), axis=1)
+    bath = HarmonicSpectators(initial_frequencies_hartree, final_frequencies_hartree, 0, 0, rotation, shift_au)
+    harmonic = _harmonic_characteristic(bath, thermal_energy, sign, dipole=dipole, derivatives=derivatives)
+    strength = float(dipole @ dipole) if harmonic.dipole is None else harmonic.dipole.strength
+    if not isfinite(strength):
+        raise ValueError("thermal dipole closure exceeds the numerical range")
+    return harmonic, strength
 
 
 def thermal_harmonic_spectrum(
@@ -639,6 +815,7 @@ def thermal_harmonic_spectrum(
     tail_tolerance: float = 1e-12,
     max_grid_points: int = 2**20,
     include_dipole_strength_density: bool = False,
+    include_radiant_power_density: bool = False,
 ) -> ThermalSeparableSpectrum:
     """Evaluate an all-quanta FC/HT harmonic profile on a photon-energy grid.
 
@@ -659,34 +836,22 @@ def thermal_harmonic_spectrum(
     The returned profile includes the positive-energy dipole weight E for
     absorption and E³ for emission, with E in Hartree. Request the separate
     dipole-strength density for comparisons to experimental spectra reduced
-    by the photon-energy factor before broadening.
+    by the photon-energy factor before broadening. For emission, the optional
+    radiant-power density uses E⁴ before broadening and has units W per cm⁻¹
+    per molecule in the emitting electronic state.
     """
     sign, thermal_energy, sigma, step = _thermal_settings(
         process, temperature_kelvin, fwhm_cm_inverse, step_cm_inverse, tail_tolerance, max_grid_points,
     )
     if not isfinite(gap_00_hartree):
         raise ValueError("gap_00_hartree must be finite")
-    dipole = _amplitude_array(transition_dipole_au, "transition_dipole_au")
-    if dipole.shape != (3,):
-        raise ValueError("transition_dipole_au must have three Cartesian components")
-    derivatives = None
-    if dipole_derivatives_au is not None:
-        derivatives = _amplitude_array(dipole_derivatives_au, "dipole_derivatives_au")
-        if derivatives.shape != (np.size(initial_frequencies_hartree), 3):
-            raise ValueError("dipole_derivatives_au must have shape (n_modes, 3)")
-    if np.iscomplexobj(dipole) or np.iscomplexobj(derivatives):
-        # FC and coordinate overlaps are real. The squared complex moment
-        # is the sum of independent real and imaginary Cartesian strengths.
-        # The Fourier phase in each generating function is left intact.
-        dipole = np.concatenate((dipole.real, dipole.imag))
-        if derivatives is not None:
-            derivatives = np.concatenate((derivatives.real, derivatives.imag), axis=1)
-    bath = HarmonicSpectators(initial_frequencies_hartree, final_frequencies_hartree, 0, 0, rotation, shift_au)
-    harmonic = _harmonic_characteristic(bath, thermal_energy, sign, dipole=dipole, derivatives=derivatives)
+    if include_radiant_power_density and process != "emission":
+        raise ValueError("radiant power density requires emission")
+    harmonic, strength = _absolute_harmonic_characteristic(
+        initial_frequencies_hartree, final_frequencies_hartree, transition_dipole_au,
+        dipole_derivatives_au, rotation, shift_au, thermal_energy, sign,
+    )
     origin = sign * HARTREE_TO_WAVENUMBER * gap_00_hartree
-    strength = float(dipole @ dipole) if harmonic.dipole is None else harmonic.dipole.strength
-    if not isfinite(strength):
-        raise ValueError("thermal dipole closure exceeds the numerical range")
     if harmonic.sidebands is None:
         energy = np.array([origin - harmonic.zero_point])
         weights = np.array([strength])
@@ -698,6 +863,8 @@ def thermal_harmonic_spectrum(
         energy, weights, harmonic, origin, 1.0,
         1.0 if strength > 0 else None, process=process, temperature_kelvin=temperature_kelvin,
         fwhm_cm_inverse=fwhm_cm_inverse, sigma=sigma, step=step, tail_tolerance=tail_tolerance,
-        max_grid_points=max_grid_points, include_dipole_strength_density=include_dipole_strength_density,
+        max_grid_points=max_grid_points, model_used="thermal_harmonic_spectrum",
+        include_dipole_strength_density=include_dipole_strength_density,
+        include_radiant_power_density=include_radiant_power_density,
         upper_photon_bound=origin if sign == -1 and thermal_energy == 0 else None,
     )

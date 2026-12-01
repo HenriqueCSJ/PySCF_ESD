@@ -23,6 +23,7 @@ PySCF ESD follows an electronic state from a molecular geometry to a spectrum wi
 - **Explain band intensities.** Adiabatic Hessian (AH) uses the two relaxed minima, their separate curvatures, Duschinsky mode mixing, and coherent Franck–Condon (FC) and Herzberg–Teller (HT) amplitudes. Vertical gradient (VG) gives a lower-cost shared-curvature model.
 - **Choose the nuclear model.** Screen for local anharmonicity automatically, or supply a periodic rotor, a coupled double well, or a vibrational resonance. Prepared rotor calculations can use a torsion-dependent signed dipole and a harmonic spectator bath at finite temperature.
 - **Calculate spin-dependent emission.** Prepared UKS/TDA and SF-TDA provide open-shell optical properties. Spin–orbit state interaction and full-space first-order response supply polarized phosphorescence, including gas-phase analytic spin-vibronic HT.
+- **Calculate prepared nonradiative rates.** Use two harmonic surfaces with supplied derivative couplings for internal conversion or spin–orbit couplings for intersystem crossing. [Prepared rates](docs/command-line.md#prepared-internal-conversion-rates)
 - **Export the underlying physics.** Get assigned sticks, broadened spectra, absolute oscillator strengths, radiative rates, lifetimes, relaxation energies, and mode-resolved contributions. The report records how each total was qualified.
 
 The benchmarks show what changes when the model changes. In CF₃NO, a periodic rotor restores the progression missed by the published harmonic treatment. In benzene, geometry and coherent HT amplitudes change different parts of the fluorescence spectrum. In naphthalene, full-space spin–orbit response recovers the dominant perpendicular emission. [Benchmarks and spectra](#spectra-gallery)
@@ -282,10 +283,12 @@ def vibronic_phosphorescence(ah_parameters, soc_result, origin_hartree):
 
 | File | What it contains |
 | --- | --- |
+| `report.txt` | Readable final report with band positions, absolute intensities, radiative quantities, dominant assignments and their convergence, followed by the available electronic and vibrational details |
 | `diagnostics.json` | Run status, requested and effective method, state tracking and phase, derivative route, and coverage by direction |
 | `properties.json` | Numerical observables from the retained transitions and diagnostics available for the chosen model |
 | `absorption_sticks.csv`, `emission_sticks.csv` | Assignments, energies, populations, signed Cartesian dipoles where available, and line oscillator strengths or Einstein A coefficients |
 | `absorption_profile.csv`, `emission_profile.csv` | Optional Gaussian-broadened relative photon-weighted density per cm⁻¹ |
+| `absorption_absolute_profile.csv`, `emission_absolute_profile.csv` | Optional absorption cross section and decadic molar absorptivity, or emission photon-rate and radiant-power densities |
 
 When the workflow records an incomplete result, the CLI exits with code 2. Check `diagnostics.json` first. Available partial sticks and profiles carry `_partial` in the filename. In Python, catch `esd.WorkflowIncomplete` and inspect `error.diagnostics` and `error.partial_spectra`. If a vibrational budget stopped the calculation, use the reported population, dipole closure and omitted-moment bounds to identify which cutoff limited the result. [Troubleshooting](docs/guide.md#troubleshoot-an-incomplete-result)
 

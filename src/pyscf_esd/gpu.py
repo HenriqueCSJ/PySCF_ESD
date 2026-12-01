@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from numbers import Integral
+from numbers import Integral, Real
 from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
@@ -22,6 +22,7 @@ from .cpu import (
     _MAX_DENSE_TDA_DIMENSION,
     _readonly,
     _TDA_RESPONSE_BLOCK_SIZE,
+    _vg_root_count,
     build_molecule,
     require_stable_reference,
 )
@@ -72,6 +73,54 @@ class GpuElectronicPoint(ElectronicPoint):
                 gradient.kernel(state=int(root_index) + 1),
                 (self.mol.natm, 3), "excited-state gradient",
             )
+
+    def cartesian_derivative_coupling(
+        self, root_index: int, *, phase: int = 1, electron_translation: bool = False,
+        minimum_gap_hartree: float = 1e-4,
+    ) -> NDArray[np.float64]:
+        """Return signed <S0|∂/∂R|Sn> in inverse bohr, in this molecule's frame.
+
+        Use the zero-based root and phase from state tracking at this geometry.
+        The gas-phase, restricted, all-electron singlet TDA route uses the
+        native GPU4PySCF Z-vector and fixed XC quadrature. Set
+        ``electron_translation=True`` for the electron-translation-factor
+        (ETF) correction, which changes the AO overlap contribution.
+        """
+        if isinstance(root_index, bool) or not isinstance(root_index, Integral):
+            raise ValueError("root_index must be a zero-based integer")
+        if isinstance(phase, bool) or not isinstance(phase, Integral) or phase not in (-1, 1):
+            raise ValueError("the tracked electronic phase must be +1 or -1")
+        if not isinstance(electron_translation, (bool, np.bool_)):
+            raise ValueError("electron_translation must be a boolean")
+        if (isinstance(minimum_gap_hartree, bool) or not isinstance(minimum_gap_hartree, Real)
+                or not np.isfinite(minimum_gap_hartree) or minimum_gap_hartree <= 0):
+            raise ValueError("minimum_gap_hartree must be positive and finite")
+
+        mf, td = self._mean_field, self._tda
+        if getattr(mf, "with_solvent", None) is not None or getattr(td, "with_solvent", None) is not None:
+            raise ValueError("GPU singlet TDA derivative couplings require a gas-phase reference")
+        if self.mol.spin != 0 or self.mol.has_ecp() or self.mol.pseudo:
+            raise ValueError("GPU singlet TDA derivative couplings require an all-electron closed shell")
+        if td._scf is not mf or td.mol is not self.mol or not td.singlet:
+            raise ValueError("GPU derivative couplings require the point's restricted singlet TDA solution")
+        if not mf.converged or not 0 <= self.scf_residual <= self.settings.scf_residual_tol:
+            raise ElectronicConvergenceError("the RKS reference fails the convergence checks for derivative coupling")
+
+        root_index = int(root_index)
+        energies = self.excitation_energies_hartree
+        dimension = self.nocc * (self.mo_coeff.shape[1] - self.nocc)
+        _vg_root_count(len(energies), root_index, dimension)
+        gaps = np.abs(np.delete(energies, root_index) - energies[root_index])
+        if energies[root_index] <= minimum_gap_hartree or np.any(gaps <= minimum_gap_hartree):
+            raise ElectronicConvergenceError("the selected root is too close to another state for an isolated NAC")
+
+        with mf.mo_coeff.device:
+            _validate_native_ic_root(td, self, root_index)
+            require_stable_reference(*self.reference_stability(), "GPU derivative-coupling reference")
+            coupling = _native_tda_coupling(
+                td, root_index, self.settings, electron_translation=electron_translation,
+            )
+        return _readonly(phase * coupling)
 
     def ground_hessian(self) -> NDArray[np.float64]:
         """Return the analytic S0 Hessian in PySCF order and Hartree/bohr²."""
@@ -220,6 +269,79 @@ def _ground_hessian(mean_field, settings, natm, *, grid_response):
             return _fp64_host(hessian.kernel(), (natm, natm, 3, 3), "ground-state Hessian")
         finally:
             del hessian.solve_mo1
+
+
+def _validate_native_ic_root(td, point, root_index):
+    """Confirm that the native solve still matches the qualified electronic point."""
+    from pyscf.dft import libxc
+    from pyscf.scf.dispersion import parse_dft
+
+    xc, _, dispersion = parse_dft(td._scf.xc)
+    if dispersion is not None or libxc.is_nlc(xc) or libxc.xc_type(xc) not in ("LDA", "GGA"):
+        raise ValueError("GPU singlet TDA derivative couplings require LDA/GGA without dispersion or NLC")
+    energies = point.excitation_energies_hartree
+    converged = td.converged.get() if hasattr(td.converged, "__cuda_array_interface__") else td.converged
+    if (np.shape(converged) != energies.shape or not np.all(converged)
+            or not np.all(point.tda_residuals <= point.settings.td_residual_tol)):
+        raise ElectronicConvergenceError("the TDA roots fail the convergence checks for derivative coupling")
+    if not np.array_equal(_fp64_host(td.e, energies.shape, "TDA roots"), energies):
+        raise ElectronicConvergenceError("the native TDA roots have changed since point qualification")
+    x, y = td.xy[root_index]
+    amplitude = point.amplitudes[root_index]
+    if not np.isscalar(y) or y != 0 or not np.array_equal(_fp64_host(x, amplitude.shape, "TDA amplitude"), amplitude):
+        raise ElectronicConvergenceError("the native TDA amplitude has changed since point qualification")
+
+
+def _native_tda_coupling(td, root_index, settings, *, electron_translation):
+    """Dispatch to the matching native direct or DF-RKS NAC implementation."""
+    try:
+        nac = td.NAC()
+    except (AttributeError, ImportError, OSError) as exc:
+        raise RuntimeError("GPU4PySCF must provide native restricted TDA derivative couplings") from exc
+    nac.cphf_max_cycle = settings.cphf_max_cycle
+    nac.cphf_conv_tol = settings.cphf_conv_tol
+    nac.ris_zvector_solver = False
+    nac.kernel(states=(0, root_index + 1))
+    energy = float(td.e[root_index])
+    shape = (td.mol.natm, 3)
+    # GPU4PySCF returns the force matrix elements and their division by the
+    # positive vertical excitation energy. IC uses the inverse-bohr result.
+    numerator = nac.de_etf if electron_translation else nac.de
+    derivative = nac.de_etf_scaled if electron_translation else nac.de_scaled
+    coupling = _fp64_host(derivative, shape, "native Cartesian derivative coupling")
+    force = _fp64_host(numerator, shape, "native force matrix element")
+    if not np.allclose(coupling * energy, force, atol=1e-13, rtol=1e-12):
+        raise ElectronicConvergenceError("native force and derivative coupling disagree on the vertical gap")
+    _check_native_ic_response(nac, root_index, energy)
+    return coupling
+
+
+def _check_native_ic_response(nac, root_index, energy):
+    """Verify the preconditioned residual of the native Z-vector equation."""
+    import cupy
+    from gpu4pyscf.df.df_jk import _make_factorized_dm
+
+    density = getattr(nac, "_dmz1doo", None)
+    if density is None or not hasattr(density, "factor_l"):
+        raise RuntimeError("GPU4PySCF did not retain the native derivative-coupling Z-vector density")
+    td = nac.base
+    mf = td._scf
+    occupied = mf.mo_occ > 0
+    virtual = mf.mo_occ == 0
+    orbo = mf.mo_coeff[:, occupied]
+    orbv = mf.mo_coeff[:, virtual]
+    adjoint = orbv.T @ mf.get_ovlp() @ density.factor_l
+    gaps = mf.mo_energy[virtual, None] - mf.mo_energy[occupied]
+    doubled_density = _make_factorized_dm(2 * density.factor_l, orbo, symmetrize=1)
+    induced = td.gen_response(singlet=None, hermi=1)(doubled_density)
+    rhs = energy * td.xy[root_index][0].T - (orbv.T @ induced @ orbo)
+    residual = _fp64_host(cupy.linalg.norm(adjoint - rhs / gaps), (), "NAC CPHF residual").item()
+    # Native solve_nos1 sets the squared Krylov cutoff to at least eps64.
+    tolerance = max(nac.cphf_conv_tol, np.sqrt(np.finfo(np.float64).eps))
+    if residual > tolerance:
+        raise ElectronicConvergenceError(
+            f"GPU derivative-coupling CPHF residual {residual:.3g} exceeds {tolerance:.3g}",
+        )
 
 
 def _make_mean_field(mol, settings, *, density_fitting=False, solvent=None):

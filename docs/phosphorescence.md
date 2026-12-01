@@ -309,16 +309,18 @@ The full-space response solves for intensity borrowing across the finite occupie
 
 ## Read phosphorescence results
 
-The electronic result exposes three sublevel photon energies, moments, splittings and vacuum Einstein rates. `sublevel_populations` is present when `temperature_kelvin` is supplied. The reported average rate weights each sublevel once. Its reciprocal is the radiative lifetime under that population model.
+The fixed-geometry electronic result and the prepared vibronic result both expose `physical_properties`. For electronic phosphorescence, it lists the three sublevels with their photon energies in Hartree, eV and cm⁻¹, vacuum wavelengths in nm, and splittings from the lowest component. Each row includes the mixed-state index, character in the target triplet subspace, real and imaginary Cartesian dipole components, dipole strength, vacuum Einstein A, radiative lifetime and radiant power. The absorption oscillator strength in each row describes excitation from the mixed ground state. The PySCF matrix driver also records the zero-based native triplet root and the retained singlet and triplet windows.
 
-The prepared vibronic result exposes `sublevel_spectra`, `sublevel_00_hartree`, `sublevel_populations` and `basis_attempts`. Its `physical_properties` report includes the total vacuum rate, radiative lifetime and a list of per-sublevel numerical summaries.
+Supplying a temperature gives the sublevel populations and their contributions to the total vacuum photon rate and power per molecule in the selected triplet. The reported lifetime is the reciprocal of the thermally averaged rate. Where two eigenvalues fall within the degeneracy tolerance, `rate_resolved` is false and individual components depend on the eigenvectors chosen within the degenerate space. The Cartesian tensor uses the supplied frame. Its diagonal signal fractions describe the weights along x, y and z. An experimental polarization also depends on orientation and collection geometry.
+
+For vibronic phosphorescence the report gives each sublevel’s adiabatic 0–0 origin, retained vibrational basis limits, vibronic rate and power, dominant assignments, and available Franck–Condon, Herzberg–Teller and interference contributions. Boltzmann averaging over the spin sublevels yields the total vacuum rate, radiant power, and the positive-photon M₃ and M₄ convergence bounds. The photon-rate fractions along the supplied Cartesian axes are available when the spectrum has resolved Cartesian dipole vectors and nonzero strength. All retained sticks remain available in `sublevel_spectra`.
 
 ```python
-import json
+from pyscf_esd import write_physical_report
 
 report = result.physical_properties
-with open("phosphorescence-properties.json", "w", encoding="utf-8") as handle:
-    json.dump(report, handle, indent=2, allow_nan=False)
+write_physical_report(result, "phosphorescence.txt")
+write_physical_report(result, "phosphorescence-properties.json")
 
 print(report["vacuum_radiative_rate_s_inverse"])
 print(report["vacuum_radiative_lifetime_s"])
@@ -330,7 +332,9 @@ for channel in report["sublevels"]:
     )
 ```
 
-Use this block after `run_prepared_phosphorescence`. A zero computed rate has no finite radiative lifetime and is reported with `None`. The measured triplet decay also depends on nonradiative loss and sublevel relaxation. A phosphorescence quantum yield requires the triplet formation probability and all relevant population-transfer and decay channels. [Physical observables and output units](numerical-results.md)
+Use this block with electronic `operators.phosphorescence(...)` or `run_prepared_phosphorescence(...)` results. For an electronic result with no input temperature, the ensemble rate, power and lifetime are `None`. A zero rate also gives `None` for the radiative lifetime. The measured triplet decay depends on nonradiative loss and sublevel relaxation. A phosphorescence quantum yield requires the triplet formation probability and the relevant population-transfer and decay channels. [Physical observables and output units](numerical-results.md)
+
+The same writer accepts `unrestricted_tda_vertical_spectrum(...)` results. Each selected root has its zero-based native index, vertical photon energy and vacuum wavelength, signed Cartesian dipole, dipole strength, oscillator strength from the UKS reference, and reverse Einstein A and line power to that reference. The report also includes the reference energy, Mₛ and ⟨S²⟩, and the total oscillator strength of the selected roots. The supported native response supplies the spin projection and leaves the root ⟨S²⟩ field unset.
 
 ## Errors and diagnostic checks
 
