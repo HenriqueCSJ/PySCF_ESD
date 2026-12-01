@@ -106,9 +106,11 @@ inputs. A converged UKS checkpoint supplies a starting orbital basis.
 
 ### Command-line replay
 
-`pyscf-esd antenna model.json --output results.antenna` writes a numerical
-report. This small analytic example uses arbitrary rates to illustrate the
-interface.
+`pyscf-esd antenna model.json --output results.antenna --verbosity 2` shows
+timed stages and available channel details on stderr. Stdout gives the path
+to `antenna.json`. The directory contains the text and offline HTML
+reports. This small analytic example uses arbitrary rates to illustrate
+the input format. [Verbosity controls](command-line.md#progress-verbosity)
 
 ```json
 {

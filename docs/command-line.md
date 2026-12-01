@@ -12,15 +12,18 @@ pyscf-esd XYZ [--output PATH] [--model auto|ah|vg] [--backend cpu|gpu]
           [--temperature K] [--sigma CM^-1] [--spectral-engine sticks|trace]
           [--trace-relative-tolerance FRACTION] [--trace-step CM^-1]
           [--coverage FRACTION] [--max-quanta N] [--max-overlaps N]
-          [--harmonic-archive NPZ]
+          [--harmonic-archive NPZ] [--verbosity 0|1|2|3]
 pyscf-esd --replay NPZ [--output PATH] [--process both|absorption|emission]
           [--temperature K] [--sigma CM^-1] [--coverage FRACTION]
           [--spectral-engine sticks|trace] [--trace-relative-tolerance FRACTION] [--trace-step CM^-1]
-          [--max-quanta N] [--max-overlaps N]
+          [--max-quanta N] [--max-overlaps N] [--verbosity 0|1|2|3]
+pyscf-esd ic CHANNEL.npz --width CM^-1 [--kernel gaussian|lorentzian]
+          [--temperature K | --level N1,N2,...] [--method correlation|explicit]
+          [--output PATH] [--verbosity 0|1|2|3]
 pyscf-esd isc CHANNEL.npz [CHANNEL.npz ...] --width CM^-1
           [--kernel gaussian|lorentzian] [--temperature K | --level N1,N2,...]
-          [--method correlation|explicit] [--output PATH]
-pyscf-esd antenna MODEL.json [--output PATH] [--plots | --no-plots]
+          [--method correlation|explicit] [--output PATH] [--verbosity 0|1|2|3]
+pyscf-esd antenna MODEL.json [--output PATH] [--plots | --no-plots] [--verbosity 0|1|2|3]
 ```
 
 ## Geometry and output
@@ -204,9 +207,9 @@ Default `250000`. Positive limit on the number of initial–final overlaps consi
 
 `--help` or `-h` prints usage and exits. `--version` prints the installed package version. An uninstalled source tree may report `source` through the package metadata fallback.
 
-### `--verbosity {0,1,2,3}`
+### Progress verbosity
 
-Available for XYZ runs, harmonic replay, `ic`, `isc`, and `antenna`. On a subcommand, put the flag after the subcommand name.
+Use `--verbosity` with an integer from 0 to 3 on XYZ runs, harmonic replay, `ic`, `isc`, and `antenna`. Put the flag after the subcommand name when using one.
 
 | Level | Progress display |
 | --- | --- |
@@ -215,7 +218,12 @@ Available for XYZ runs, harmonic replay, `ic`, `isc`, and `antenna`. On a subcom
 | 2 | Adds workflow-specific details such as geometry steps, spectral basis attempts, and channel qualification. |
 | 3 | Adds native PySCF logging when the workflow runs an electronic calculation. |
 
-Progress is streamed to stderr. The final output uses stdout and the result files retain their full detail at every level. For example, `pyscf-esd water.xyz --model vg --verbosity 2 > summary.txt 2> progress.log` saves the two streams independently.
+Progress and errors go to stderr. Stdout carries the spectral or rate summary followed by its report path, or the path to `antenna.json` for `antenna`. Every level writes the same kinds of result files.
+
+```bash
+pyscf-esd examples/water.xyz --model vg --basis '6-31+g*' --verbosity 2 \
+  --output water-vg.esd > summary.txt 2> progress.log
+```
 
 ## Exit status and recoverable output
 

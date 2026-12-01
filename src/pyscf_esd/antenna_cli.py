@@ -97,7 +97,11 @@ def _experimental_estimates(data):
 
 
 def replay_antenna_data(data) -> dict:
-    """Run the versioned prepared antenna model read by the command line."""
+    """Evaluate a versioned prepared antenna model and return numerical results.
+
+    Input may supply a kinetic network, measured inputs, or an energy
+    alignment. This function returns data for the report writers.
+    """
     if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise ValueError("prepared antenna model requires schema_version 1")
     allowed = {"schema_version", "states", "rates", "transfers", "emission_lines", "conditions",
@@ -162,6 +166,7 @@ def replay_antenna_data(data) -> dict:
 
 
 def replay_antenna(argv: list[str]) -> int:
+    """Write antenna reports and print the numerical JSON path to stdout."""
     parser = argparse.ArgumentParser(prog="pyscf-esd antenna", description=__doc__)
     parser.add_argument("model", type=Path, help="versioned prepared antenna JSON")
     parser.add_argument("--output", type=Path, help="new result directory (default: input name with .antenna)")

@@ -107,6 +107,11 @@ def _check_channels(channels):
 
 
 def replay_isc(argv):
+    """Replay prepared ISC or reverse-ISC channels and export their rates.
+
+    The result summary goes to stdout and timed progress goes to stderr.
+    An unqualified total is retained with its channel diagnostics and exit code 2.
+    """
     parser = argparse.ArgumentParser(prog="pyscf-esd isc", description=__doc__)
     parser.add_argument("channel", type=Path, nargs="+", metavar="CHANNEL.npz",
                         help="one prepared archive per distinct final electronic state")

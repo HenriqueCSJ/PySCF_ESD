@@ -26,7 +26,7 @@ for process, failure in workflow.get("spectrum_failures", {}).items():
     print(process, failure["reason"])
 ```
 
-Save the complete diagnostics when reporting a failure. A missing `properties.json` can mean preparation stopped before a spectrum was available. A missing `diagnostics.json` can indicate invalid arguments, an unavailable dependency, an unwritable destination or an interrupted file publication. Check the terminal output and process exit status as well.
+Save the complete diagnostics when reporting a failure. An incomplete calculation may write a report with a reason and any retained results. If `diagnostics.json` is missing, check the exit status and stderr for an input, dependency, preparation or publication failure. Use `--verbosity 2` to record the geometry and numerical checks during a rerun. [Saving progress and results](command-line.md#progress-verbosity)
 
 ## Installation and import failures
 

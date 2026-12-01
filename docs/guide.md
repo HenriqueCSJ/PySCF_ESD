@@ -21,7 +21,8 @@ Choose the extra that matches the calculation.
 - `.` installs NumPy and the base spectral solvers, including harmonic sticks and the one-coordinate constant-mass DVR.
 - `.[pyscf]` installs PySCF 2.15 or newer for the adapters and explicitly selected electronic routes. The minimum version includes the corrected CPHF Krylov solver. [PySCF v2.15.0](https://github.com/pyscf/pyscf/releases/tag/v2.15.0)
 - `.[anharmonic]` adds SciPy for the additional anharmonic solvers.
-- `.[workflow]` installs both extras for the CLI and full CPU workflow. Use `pip install -e '.[workflow]'` when editing the repository.
+- `.[workflow]` installs PySCF, SciPy and geomeTRIC for the CLI and full CPU workflow. Use `pip install -e '.[workflow]'` when editing the repository.
+- `.[plots]` adds Matplotlib for the prepared lanthanide antenna figures.
 
 The command `python -m pyscf_esd` is equivalent to `pyscf-esd` in the active environment.
 
@@ -59,11 +60,13 @@ The [full CLI reference](command-line.md) also covers backend selection, solvent
 - `--temperature K` sets the initial population temperature separately for each direction. Default is 0 K. Emission assumes a relaxed emitting ensemble.
 - `--sigma CM^-1` controls Gaussian broadening. Default is 50 cm⁻¹. Set 0 to write sticks only.
 - `--max-quanta N` and `--max-overlaps N` bound the adaptive vibrational calculation. Defaults are 32 and 250,000. The CLI targets 99.5% population and, where defined, final dipole-strength coverage. Python can set an explicit `coverage`.
+- `--verbosity 0|1|2|3` selects the progress detail. Timed stages are the default. Save stderr to keep a separate progress log. [Progress levels](command-line.md#progress-verbosity)
 
 Set `OMP_NUM_THREADS` before running for reproducible thread counts. Otherwise the CLI chooses up to four threads for at most 12 atoms and up to eight for larger inputs. Record the settings, thread count and package versions when comparing performance or numerical tolerances.
 
 ## Read the output
 
+- **`report.txt`** includes the method, state and model, spectral observables, coverage, applicable method citations, and the files for this run.
 - **`diagnostics.json`** records the run status, model, file names, effective and requested electronic settings, reference attempts, and available checks on geometry, tracking, derivatives, anharmonicity and vibrational coverage. It is written last. A recorded incomplete result exits with code 2. Invalid CLI input, unavailable dependencies or filesystem failures may produce only an error message.
 - **`absorption_sticks.csv` and `emission_sticks.csv`** give photon energies in Hartree and cm⁻¹, initial populations, squared transition dipoles, assignment labels, signed Cartesian dipole components where available, and process-specific physical strengths. Empty fields represent quantities outside the selected model. Check the assignment scheme before comparing harmonic quanta with dominant VCI labels or DVR levels.
 - **`*_profile.csv`** gives the Gaussian-broadened photon-weighted density on a wavenumber grid. The CSV uses relative prefactors, with weights proportional to photon energy for absorption and its cube for emission. Use the absolute strength columns in the sticks or the rates in `properties.json` for physical units.

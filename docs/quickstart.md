@@ -7,13 +7,13 @@ Start with the bundled water input to check that the electronic and spectral wor
 From the installed repository, run the following in a Linux or WSL shell.
 
 ```bash
-pyscf-esd examples/water.xyz --model vg --basis '6-31+g*' \
+pyscf-esd examples/water.xyz --model vg --basis '6-31+g*' --verbosity 2 \
   --output water-vg.esd
 ```
 
-The XYZ contains Cartesian coordinates in ångström. The driver optimizes the ground-state geometry, resolves the selected singlet, forms the VG model and converges absorption and relaxed-state emission. Electronic and basis-growth progress appears on standard error.
+The XYZ contains Cartesian coordinates in ångström. The driver optimizes the ground-state geometry, resolves the selected singlet, forms the VG model and converges absorption and relaxed-state emission. The default progress display shows timed stages. The example uses level 2 to show geometry steps and vibrational basis attempts on standard error. [Verbosity controls](command-line.md#progress-verbosity)
 
-The output directory contains `diagnostics.json`, `properties.json` and the available absorption and emission sticks and profiles. A successful run exits with code 0. Use the diagnostics to establish completion before interpreting the spectra.
+Start with `water-vg.esd/report.txt` for the method, main physical results and convergence checks. The directory also contains `diagnostics.json`, `properties.json` and the available absorption and emission sticks and profiles. Check the run status before interpreting the spectra. A successful run exits with code 0.
 
 ```python
 import json
@@ -69,7 +69,7 @@ for process, spectrum in result.spectra.items():
 print(result.physical_properties["spectra"]["emission"]["vacuum_radiative_rate_s_inverse"])
 ```
 
-The Python workflow returns arrays and dictionaries. The CLI writes its JSON and CSV files. Prepared solver functions accept your own surfaces, Hessians and signed dipoles. [Python API](api.md) · [Prepared data](prepared-data.md)
+The Python workflow returns arrays and dictionaries. `progress=print` displays stage messages and `esd.write_physical_report(result, "water-report.txt")` exports the result as text. Prepared solver functions accept your own surfaces, Hessians and signed dipoles. [Python API](api.md) · [Prepared data](prepared-data.md)
 
 ## Select the target state
 

@@ -134,7 +134,7 @@ def _text_time(value, sigma=None):
 
 
 def format_antenna_report(report: dict) -> str:
-    """Summarize prepared and measured results without modifying canonical numbers."""
+    """Format available antenna results, units, uncertainties, and references."""
     title = "PySCF ESD — antenna photophysics"
     lines = [title, "=" * len(title)]
     conditions = report.get("conditions", {})
@@ -312,7 +312,11 @@ def format_antenna_report(report: dict) -> str:
 
 
 def publish_antenna_report(output: Path, report: dict, *, plots: bool | None = None) -> None:
-    """Write the report in a fresh directory after generating its files successfully."""
+    """Publish text, HTML, JSON, and CSV files in a fresh result directory.
+
+    Plots are requested explicitly with ``True``, disabled with ``False``, and
+    generated when Matplotlib and plottable data are available with ``None``.
+    """
     from .antenna_html import write_antenna_html
     from .antenna_tables import write_antenna_tables
 

@@ -52,6 +52,11 @@ def _diagnostic_lines(diagnostics):
 
 
 def replay_ic(argv):
+    """Replay prepared IC data and export the rate and numerical qualification.
+
+    The result summary goes to stdout and timed progress goes to stderr.
+    A computed rate that fails qualification is retained with exit code 2.
+    """
     parser = argparse.ArgumentParser(prog="pyscf-esd ic", description=__doc__)
     parser.add_argument("channel", type=Path, metavar="CHANNEL.npz")
     parser.add_argument("--width", type=float, required=True, metavar="CM^-1",

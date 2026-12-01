@@ -315,6 +315,8 @@ Supplying a temperature gives the sublevel populations and their contributions t
 
 For vibronic phosphorescence the report gives each sublevel’s adiabatic 0–0 origin, retained vibrational basis limits, vibronic rate and power, dominant assignments, and available Franck–Condon, Herzberg–Teller and interference contributions. Boltzmann averaging over the spin sublevels yields the total vacuum rate, radiant power, and the positive-photon M₃ and M₄ convergence bounds. The photon-rate fractions along the supplied Cartesian axes are available when the spectrum has resolved Cartesian dipole vectors and nonzero strength. All retained sticks remain available in `sublevel_spectra`.
 
+The prepared vibronic text report puts the ensemble observables before the individual sublevels and shows each sublevel’s population, origin, weighted rate and numerical qualification. Use `format_physical_report(result, detailed=False)` for the compact view. [Report formatters](api-reference.md#format_physical_report-and-write_physical_report)
+
 ```python
 from pyscf_esd import write_physical_report
 

@@ -10,10 +10,12 @@ Pass `harmonic_archive="model.npz"` to `run_vibronic` or `pyscf.esd.run` to save
 
 ```sh
 pyscf-esd molecule.xyz --model ah --harmonic-archive model.npz --output first-run.esd
-pyscf-esd --replay model.npz --temperature 298.15 --coverage 0.999 --output thermal.esd
+pyscf-esd --replay model.npz --temperature 298.15 --coverage 0.999 --verbosity 2 --output thermal.esd
 ```
 
 Use the base package and NumPy for replay. Change the direction, temperature, coverage or vibrational basis budget without running electronic calculations. CLI replay can also change the Gaussian broadening of its exported profile. The archive contains the mass-dependent frequencies and signed normal-coordinate map, so replay uses the isotope masses of the original model.
+
+Level 2 shows the nuclear convergence steps. Each replay writes its own report and numerical files, including the source archive and the elapsed time before export. [Progress controls](command-line.md#progress-verbosity) · [Reading output](numerical-results.md)
 
 ```python
 from pyscf_esd import load_harmonic_model, run_harmonic_archive

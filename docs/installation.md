@@ -15,7 +15,7 @@ python -m pip install --upgrade pip
 python -m pip install '.[workflow]'
 ```
 
-This installs the package, PySCF and SciPy. The checkout also contains the examples, molecular inputs, test suite and documentation. Install an editable checkout when developing the package.
+This installs the package, PySCF, SciPy and geomeTRIC. The checkout also contains the examples, molecular inputs, test suite and documentation. Install an editable checkout when developing the package.
 
 ```bash
 python -m pip install -e '.[workflow]'
@@ -26,7 +26,8 @@ The optional dependency groups are defined in [pyproject.toml](https://github.co
 - The base package requires NumPy 1.24 or newer and provides the prepared harmonic and one-coordinate DVR solvers.
 - `.[pyscf]` adds PySCF 2.15.0 or newer for electronic structure and PySCF adapters.
 - `.[anharmonic]` adds SciPy 1.10 or newer for solvers that use SciPy.
-- `.[workflow]` combines the PySCF and anharmonic dependencies for the CPU command-line workflow.
+- `.[workflow]` combines the PySCF and anharmonic dependencies with geomeTRIC for geometry optimization.
+- `.[plots]` adds Matplotlib for PNG and SVG output from the antenna command.
 
 For the same installation from outside the checkout, use a Git URL. Keep a local checkout as well if you need the bundled examples.
 

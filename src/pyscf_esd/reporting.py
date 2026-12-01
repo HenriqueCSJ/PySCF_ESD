@@ -1,4 +1,4 @@
-"""Human-readable and machine-readable reports from completed calculation data."""
+"""Human-readable and machine-readable reports from retained calculation data."""
 
 from __future__ import annotations
 
@@ -406,10 +406,13 @@ def _method_context(lines, props):
 
 
 def format_physical_report(result_or_properties, *, detailed: bool = True) -> str:
-    """Render a spectrum result or saved properties mapping without electronic calculations.
+    """Render the available physical quantities from a result or saved properties.
 
-    The detailed form adds the available mode, electronic, assignment and convergence
-    records. Line lists and sampled profiles are available in the CLI CSV exports.
+    Accepts an object with ``physical_properties`` or a properties dictionary.
+    The summary identifies the model and run status and presents the available
+    observables, including spin-sublevel contributions for prepared
+    phosphorescence. The detailed form adds available electronic, mode,
+    assignment, and convergence records. Rendering uses existing data.
     """
     props = _properties(result_or_properties)
     lines = ["PySCF ESD physical results", "=" * 26]
@@ -559,7 +562,11 @@ def format_physical_report(result_or_properties, *, detailed: bool = True) -> st
 
 
 def write_physical_report(result_or_properties, path) -> None:
-    """Write readable UTF-8 text (.txt) or the complete numerical report (.json)."""
+    """Export existing properties as detailed UTF-8 text or full-precision JSON.
+
+    Select the format with the ``.txt`` or ``.json`` filename suffix. This accepts
+    the same result objects and saved dictionaries as ``format_physical_report``.
+    """
     path = Path(path)
     props = _properties(result_or_properties)
     if path.suffix.lower() == ".txt":

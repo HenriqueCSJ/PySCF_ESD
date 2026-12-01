@@ -1,4 +1,4 @@
-"""Predict spectra from one XYZ file or replay a prepared harmonic model."""
+"""Predict spectra from XYZ input or replay prepared spectra, rates, and antenna models."""
 
 from __future__ import annotations
 
@@ -264,6 +264,7 @@ def _write_trace_profiles(directory, stem, profile, entry):
 
 
 def _publish(output: Path, payload: dict, result: VibronicResult | None, sigma: float):
+    """Write the spectrum reports, available CSV exports, and run diagnostics."""
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".pyscf-esd-", dir=output.parent) as temporary:
         staged = Path(temporary)
@@ -369,6 +370,7 @@ def _level(value):
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run a CLI workflow with progress on stderr and final output on stdout."""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["ic"]:
         from .ic_cli import replay_ic
@@ -486,6 +488,8 @@ def main(argv: list[str] | None = None) -> int:
     nuclear_options = {
         "process": args.process, "temperature_kelvin": args.temperature, "coverage": args.coverage,
         "max_quanta": args.max_quanta, "max_overlaps": args.max_overlaps,
+        # The workflow's public callback receives stage messages. Downstream
+        # solver events use the CLI progress context for level filtering.
         "progress": progress if args.verbosity else None,
     }
     if args.spectral_engine == "trace":

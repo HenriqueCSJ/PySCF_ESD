@@ -22,12 +22,14 @@ result = esd.run(
     process="both", progress=print,
 )
 print(result.model_used)
-print(result.physical_properties["spectra"]["emission"])
+print(esd.format_physical_report(result, detailed=False))
 ```
 
 This example launches a complete electronic and nuclear calculation and requires the GPU dependencies for its selected backend. For a CPU gas-phase calculation, set `backend="cpu"` and omit `solvent`. Named C-PCM solvents in this high-level interface require the GPU backend. The starting `Mole` supplies geometry, charge, a single named basis and atomic masses, including isotope overrides. Use `masses_amu` to override that ordered mass list explicitly.
 
 `esd.run` requires a built closed-shell `Mole`, spherical all-electron orbitals, point nuclei, `symmetry=False` and real atoms. It accepts one named basis string. For a custom `Settings` instance, call [`run_vibronic`](api-reference.md#run-vibronic) directly. A caller-prepared `Mole` can start in ångström because `esd.run` obtains its internal coordinates in bohr. The coordinate-array interface expects bohr.
+
+`progress=print` displays stage messages as they arrive. Supply your own one-argument callback to send those strings to a logger. Use `esd.write_physical_report(result, "report.txt")` to save the detailed report, or pass a `.json` path to save the numerical properties. [Reporting API](api-reference.md#format_physical_report-and-write_physical_report)
 
 ## Choose an API entry point
 

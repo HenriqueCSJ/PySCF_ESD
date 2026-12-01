@@ -24,7 +24,11 @@ run_vibronic(
     target_index=0, masses_amu=None, model="auto", backend="cpu",
     solvent=None, process="both", temperature_kelvin=0.0,
     coverage=0.995, max_quanta=32, max_overlaps=250_000,
-    fallback_xc=(), harmonic_archive=None, progress=None,
+    spectral_engine="sticks", sigma_cm_inverse=50.0,
+    trace_relative_tolerance=1e-6, trace_step_cm_inverse=None,
+    fallback_xc=(), harmonic_archive=None, optimizer="auto",
+    optimization_checkpoint=None, resume_optimization=False,
+    root_following="isolated", progress=None,
 )
 ```
 
@@ -36,7 +40,7 @@ run_vibronic(
 - `coverage` is the target for the numerical coverage checks. `max_quanta` bounds the adaptive total vibrational quantum cutoff. `max_overlaps` bounds the product of initial and final harmonic basis sizes.
 - `fallback_xc` is an ordered sequence of allowed alternative functional names. Each attempted functional starts a complete electronic preparation with its own root ordering.
 - `harmonic_archive` is an optional file path for the prepared harmonic model. A successful preparation writes it before automatic anharmonic screening or the spectral solve. It can be passed to `run_harmonic_archive`.
-- `progress` accepts a callback receiving one stage message as a string. `progress=print` is sufficient for console feedback.
+- `progress` accepts a callback receiving one stage message as a string. For example, `progress=print` displays updates. The [CLI verbosity levels](command-line.md#progress-verbosity) control the driver’s terminal output.
 
 Returns `VibronicResult`. A checked calculation that cannot qualify the requested result raises `WorkflowIncomplete`. Invalid input can raise `ValueError`. [Workflow source](https://github.com/HenriqueCSJ/PySCF_ESD/blob/main/src/pyscf_esd/workflow.py)
 
@@ -62,11 +66,13 @@ The supported electronic models depend on the selected derivative route. Consult
 
 `VibronicResult` provides `model_requested`, `model_used`, `spectra`, `diagnostics` and the computed `physical_properties` property. `spectra` maps process names to `HarmonicSpectrum` or `AnharmonicSpectrum`. Read `model_used` to determine which model the automatic calculation qualified.
 
-`WorkflowIncomplete` provides `diagnostics` and `partial_spectra`. The partial dictionary can be empty when failure occurred during electronic preparation. Coverage and status in the diagnostics determine how to interpret any retained lines. The numerical report aggregates those retained lines using their supplied populations. [Output interpretation](numerical-results.md)
+`WorkflowIncomplete` provides `diagnostics`, `partial_spectra`, `partial_profiles` and `partial_moments`. The partial dictionaries can be empty when failure occurs during electronic preparation. Coverage and status in the diagnostics determine how to interpret retained data. [Output interpretation](numerical-results.md)
 
 ### `format_physical_report` and `write_physical_report`
 
-`format_physical_report(result_or_properties, *, detailed=True)` returns a string. For an assigned absorption or emission spectrum, `detailed=False` selects the terminal summary. `write_physical_report(result_or_properties, path)` writes a UTF-8 text report (`.txt`) or full-precision numerical data (`.json`). Both functions accept a result with `.physical_properties` or a saved properties dictionary. They use the data already present in that result. The CLI additionally computes Gaussian profiles when broadening is enabled.
+`format_physical_report(result_or_properties, *, detailed=True)` returns a string. Use `detailed=False` for a compact summary. The detailed report can include electronic and vibrational diagnostics, assignment and convergence information, trace moments, or the sublevel contributions of prepared phosphorescence.
+
+`write_physical_report(result_or_properties, path)` writes a UTF-8 `.txt` report or the numerical properties as `.json`. Both functions accept a result with `.physical_properties` or a saved properties dictionary and use its available fields. For CLI sticks, the driver adds Gaussian profile properties when broadening is enabled.
 
 ## Prepared intersystem crossing
 

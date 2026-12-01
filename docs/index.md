@@ -14,6 +14,8 @@ pyscf-esd examples/water.xyz --model vg --basis '6-31+g*' --output water-vg.esd
 
 The full automatic default uses CPU, PBE0/def2-TZVPD, the first singlet at relaxed S₀, 0 K and both absorption and emission. It prepares the two surfaces, includes Duschinsky rotation and available HT amplitudes, then screens for supported anharmonic corrections. [Workflow and models](guide.md)
 
+Timed stages appear in the terminal by default. Add `--verbosity 2` to see geometry and convergence details. [Progress levels](command-line.md#progress-verbosity)
+
 The same package can be used in a PySCF script.
 
 ```python
@@ -37,7 +39,7 @@ print(result.physical_properties["spectra"]["emission"]["vacuum_radiative_rate_s
 
 ## Obtain the physics from the output
 
-Read assigned lines, oscillator strengths, radiative rates and lifetimes, emitted powers, spectral moments and relaxation quantities from JSON and CSV. Check the completion status and the coverage for the requested observable. [Physical quantities and files](numerical-results.md)
+Open `report.txt` for the calculation settings, main observables, coverage and method references. Use JSON and CSV for numerical values and complete line lists. Prepared antenna calculations also produce an offline HTML report. [Physical quantities and files](numerical-results.md) · [Antenna reports](antenna-kinetics.md#reading-the-outputs)
 
 For experimental comparisons, choose an energy or wavelength axis, a width convention and any displayed energy alignment explicitly. The comparison guide explains density conversion, normalization and how to retain the native prediction alongside an aligned spectrum. [Broadening and experimental comparison](spectral-comparison.md)
 

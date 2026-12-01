@@ -597,6 +597,7 @@ def run_prepared_ah(
     "trace" engine returns all-quanta moments and a Gaussian profile given
     by sigma_cm_inverse. Set sigma_cm_inverse to zero for moments alone.
     Coverage, max_quanta and max_overlaps apply only to sticks.
+    Pass ``progress(message: str)`` to receive nuclear solver stage messages.
     """
     _validate_spectral_options(
         process, temperature_kelvin, coverage, max_quanta, max_overlaps,
@@ -720,6 +721,9 @@ def run_vibronic(
     Supply ``harmonic_archive`` to save the prepared harmonic reference before
     anharmonic screening or spectral convergence. Replay uses its saved
     electronic model with the requested nuclear settings.
+    Pass ``progress(message: str)`` to receive workflow stage messages, including
+    reference retries and spectral qualification. CLI verbosity is a separate
+    presentation setting.
     """
     from .pyscf_adapter import _validated_masses
 

@@ -1,6 +1,8 @@
 # Numerical results
 
-Open `report.txt` for the final physical results. The first section gives the spectral observables and their convergence. The following sections provide the available electronic roots, molecular structures, mode properties, intensity decomposition and numerical bounds. Use `properties.json` for full numerical precision, the listed CSVs for individual transitions and curves, and `diagnostics.json` for solver history. The [comparison guide](spectral-comparison.md) covers plotting, broadening and energy alignment.
+Open `report.txt` for the calculation status, method, state, and available spectral observables and convergence checks. More detailed sections include electronic roots, molecular structures, mode properties, intensity decomposition and numerical bounds where available. The report also lists written files and applicable method citations. Use `properties.json` for numerical precision, the listed CSVs for individual transitions and curves, and `diagnostics.json` for solver history. The [comparison guide](spectral-comparison.md) covers plotting, broadening and energy alignment.
+
+CLI reports carry the input path and elapsed time before export when available. The [progress log](command-line.md#progress-verbosity) follows calculation stages on stderr and records the wall time through report publication when the reporting stage completes.
 
 ## Read an existing calculation
 
@@ -81,7 +83,7 @@ Each spectrum summary reports coverage for the initial population and final dipo
 
 ## Get every line from CSV
 
-`absorption_sticks.csv` and `emission_sticks.csv` each contain one row per retained transition. Partial files carry `_partial` before `_sticks.csv` or `_profile.csv`. The stick columns include:
+`absorption_sticks.csv` and `emission_sticks.csv` each contain one row per retained transition. In stick runs, partial files carry `_partial` before `_sticks.csv` or `_profile.csv`. Trace runs report profile and moment qualification separately. The stick columns include:
 
 - `energy_hartree`, `energy_eV`, `wavenumber_cm^-1` and the equivalent `vacuum_wavelength_nm`.
 - `population`, `dipole_strength_au^2`, and the Cartesian `transition_dipole_*_au` components where available.

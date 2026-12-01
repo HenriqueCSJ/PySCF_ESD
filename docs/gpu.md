@@ -24,7 +24,7 @@ The CLI reads XYZ coordinates in ångström. This command requests independently
 pyscf-esd molecule.xyz --backend gpu --model ah --xc pbe0 --basis def2-svp --temperature 298 --sigma 33.9728720115 --output gpu-ah.esd
 ```
 
-Here `--sigma` is the Gaussian standard deviation in cm⁻¹, giving FWHM 80 cm⁻¹. See the [output guide](numerical-results.md) for absolute strengths and rates.
+Here `--sigma` is the Gaussian standard deviation in cm⁻¹, giving FWHM 80 cm⁻¹. Use `--verbosity 2` for geometry and spectral convergence details, or `--verbosity 3` to include native electronic logging. Save stderr to retain the progress log alongside the physical report. [Progress controls](command-line.md#progress-verbosity) · [Absolute strengths and rates](numerical-results.md)
 
 The PySCF module accepts a built, closed-shell molecule with spherical all-electron basis functions and `symmetry=False`.
 

@@ -24,6 +24,7 @@ PySCF ESD follows an electronic state from a molecular geometry to a spectrum wi
 - **Choose the nuclear model.** Screen for local anharmonicity automatically, or supply a periodic rotor, a coupled double well, or a vibrational resonance. Prepared rotor calculations can use a torsion-dependent signed dipole and a harmonic spectator bath at finite temperature.
 - **Calculate spin-dependent emission.** Prepared UKS/TDA and SF-TDA provide open-shell optical properties. Spin–orbit state interaction and full-space first-order response supply polarized phosphorescence, including gas-phase analytic spin-vibronic HT.
 - **Calculate prepared nonradiative rates.** Use two harmonic surfaces with supplied derivative couplings for internal conversion or spin–orbit couplings for intersystem crossing. [Prepared rates](docs/command-line.md#prepared-internal-conversion-rates)
+- **Quantify lanthanide sensitization.** Replay prepared transfer and emission channels for capture, loss budgets, yields, and brightness. Compare supplied ligand and metal energies with the applicable empirical screen. [Antenna kinetics](docs/antenna-kinetics.md)
 - **Export the underlying physics.** Get assigned sticks, broadened spectra, absolute oscillator strengths, radiative rates, lifetimes, relaxation energies, and mode-resolved contributions. The report records how each total was qualified.
 
 The benchmarks show what changes when the model changes. In CF₃NO, a periodic rotor restores the progression missed by the published harmonic treatment. In benzene, geometry and coherent HT amplitudes change different parts of the fluorescence spectrum. In naphthalene, full-space spin–orbit response recovers the dominant perpendicular emission. [Benchmarks and spectra](#spectra-gallery)
@@ -39,10 +40,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install '.[workflow]'
 
-pyscf-esd examples/water.xyz --model vg --basis '6-31+g*' --output water.esd
+pyscf-esd examples/water.xyz --model vg --basis '6-31+g*' --verbosity 2 --output water.esd
 ```
 
-The [bundled water input](examples/water.xyz) exercises VG with a small basis. Look for `properties.json`, `diagnostics.json`, and the absorption and emission CSVs in `water.esd/`.
+The [bundled water input](examples/water.xyz) exercises VG with a small basis. Follow the geometry and spectral checks in the terminal, then open `water.esd/report.txt`. The same directory contains numerical properties, solver diagnostics, and the absorption and emission CSVs.
 
 ```bash
 pyscf-esd molecule.xyz --output run.esd
@@ -279,7 +280,11 @@ def vibronic_phosphorescence(ah_parameters, soc_result, origin_hartree):
 
 ## Output
 
-### Files from the command line
+### Run progress and result files
+
+Use `--verbosity 0` for final output and errors, `1` (default) for timed stages, `2` for iteration and convergence details, or `3` to add native PySCF logs during electronic calculations. The flag works for XYZ calculations, harmonic replay, `ic`, `isc`, and `antenna`. Progress goes to stderr and the final terminal output goes to stdout. [CLI verbosity and redirection](docs/command-line.md#progress-verbosity)
+
+For spectra, the output directory contains the following files. A report includes method citations where applicable.
 
 | File | What it contains |
 | --- | --- |
@@ -289,6 +294,8 @@ def vibronic_phosphorescence(ah_parameters, soc_result, origin_hartree):
 | `absorption_sticks.csv`, `emission_sticks.csv` | Assignments, energies, populations, signed Cartesian dipoles where available, and line oscillator strengths or Einstein A coefficients |
 | `absorption_profile.csv`, `emission_profile.csv` | Optional Gaussian-broadened relative photon-weighted density per cm⁻¹ |
 | `absorption_absolute_profile.csv`, `emission_absolute_profile.csv` | Optional absorption cross section and decadic molar absorptivity, or emission photon-rate and radiant-power densities |
+
+Prepared IC and ISC write `report.txt` and `rates.json`. Antenna calculations write `report.txt`, an offline `report.html`, `antenna.json`, and the available CSVs and figures. See the [rate commands](docs/command-line.md#prepared-intersystem-crossing-rates) and [antenna outputs](docs/antenna-kinetics.md#reading-the-outputs).
 
 When the workflow records an incomplete result, the CLI exits with code 2. Check `diagnostics.json` first. Available partial sticks and profiles carry `_partial` in the filename. In Python, catch `esd.WorkflowIncomplete` and inspect `error.diagnostics` and `error.partial_spectra`. If a vibrational budget stopped the calculation, use the reported population, dipole closure and omitted-moment bounds to identify which cutoff limited the result. [Troubleshooting](docs/guide.md#troubleshoot-an-incomplete-result)
 
