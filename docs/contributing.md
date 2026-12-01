@@ -59,7 +59,9 @@ python -m mkdocs serve
 
 Keep existing page and section anchors working when reorganizing a guide. Link to repository files with an absolute GitHub URL when the target is outside `docs/`. Figures, downloadable benchmark data and the manuscript PDF are static assets copied into the documentation build.
 
-The public site is hosted on [Read the Docs](https://pyscf-esd.readthedocs.io/en/latest/). The project was imported from its public GitHub URL and currently uses manually triggered builds. Maintainers can select **Builds** in the [project dashboard](https://app.readthedocs.org/projects/pyscf-esd/) and trigger `latest` after pushing an update. Confirm the built Git commit and the live pages before announcing a documentation release.
+The public site is hosted on [Read the Docs](https://pyscf-esd.readthedocs.io/en/latest/). GitHub sends push events to Read the Docs, which builds the `latest` documentation from `main`. Match the commit in the [build history](https://app.readthedocs.org/projects/pyscf-esd/builds/) with the pushed commit and check the live pages before announcing a documentation release.
+
+If a push does not queue a build, check **Recent Deliveries** for the Read the Docs webhook in the [GitHub repository settings](https://github.com/HenriqueCSJ/PySCF_ESD/settings/hooks). The Read the Docs build dashboard also offers a manual rebuild for recovery.
 
 ## Submit a change
 
