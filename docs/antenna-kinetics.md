@@ -347,3 +347,188 @@ The source notes document the inconsistent singlet and triplet rate
 labels and the conflicting quantum-yield excitation wavelengths.
 [Article](https://doi.org/10.1021/acs.jpclett.4c02417) ·
 [Supporting information](https://doi.org/10.1021/acs.jpclett.4c02417.s001)
+
+## Testing competing transfer paths with withheld rises
+
+Use a decay to calibrate the lifetime of a feeding state, then predict
+how fast its product appears. The following command compares two pure
+routes for the same Eu sample and writes every observed and predicted
+point, the scoring masks, gains and sensitivity checks.
+
+```console
+python examples/validate_antenna_eu_gd.py --compare-paths --output comparison.json
+```
+
+Only the target of the ligand triplet transfer changes. One network feeds
+⁵D₁ directly. The other feeds ⁵D₂, which relaxes into ⁵D₁. Both use the
+same experimental ligand lifetimes, transfer rate and 0.80 ms lifetime
+of ⁵D₀. The 490 nm decay from 0.8 to 6 ns gives 1.795 ns for ⁵D₂.
+The 585 nm decay from 0.1 to 5 µs gives 1.429 µs for ⁵D₁. Each hypothesis
+and channel has a single nonnegative gain obtained on the decay alone
+with zero background. At 615 nm the gain uses 20 to 100 µs. The first
+100 ps are excluded at 490 and 585 nm. No time shift is fitted.
+
+- **585 nm.** On 60 withheld samples from 0.1 to 10 ns the normalized
+  RMSE is 49.58% for direct feeding and 11.33% via ⁵D₂. The observed
+  intensity reaches 0.5 at 0.814 ns. Direct feeding is already above
+  this level at the first evaluated delay of 0.104 ns. The cascade
+  reaches it at 1.337 ns. Removing points before 0.5 ns leaves errors
+  of 31.33% and 10.85%. The cascade ranks first while both primary
+  predictions miss the 10% shape criterion.
+- **615 nm.** The 109 samples from 3.89 ns to 20 µs give 3.47% and
+  3.54% respectively. The RMS distance between predictions is only
+  0.094% of the channel peak. Both exceed the error criterion in
+  the separate tail from 100 µs onward (16.37%).
+- **490 nm.** The direct network cannot populate ⁵D₂. Its gain is
+  undefined and its signal is zero. The cascade misses the early
+  0.1 to 0.8 ns interval (49.56% error). This diagnostic channel
+  does not vote in the comparison.
+
+The primary response is an impulse. An additional centered 30 ps FWHM
+Gaussian tests sensitivity to resolution. The measured Eu response
+was unavailable. Separate controls use 1.4 and 1.8 ns for ⁵D₂ from the
+published range. These are sensitivity checks, with the decay fit
+retained as the primary estimate. The ranking at 585 nm is unchanged
+in all checks. No branch fraction or statistical significance follows
+from the correlated samples digitized from
+[Miyazaki et al., Fig. S7](https://doi.org/10.1021/acs.jpclett.4c02417.s001).
+The ligand-triplet lifetime of 65.4 ps is an input from the
+[article](https://doi.org/10.1021/acs.jpclett.4c02417).
+
+### Applying the test to another system
+
+The library accepts named `AntennaKinetics` networks with a common
+preparation and a detector defined by a state name or fixed optical
+weights. For example, given a donor, intermediate and terminal state
+with independently measured donor and terminal lifetimes, the following
+function predicts the terminal signal. The intermediate is assumed to
+feed the terminal state with unit branching in this example.
+
+```python
+from pyscf_esd import (
+    AntennaKinetics, Transition, compare_rise_predictions, fit_decay_lifetime,
+)
+
+def test_entry_routes(intermediate, product, tau_d, tau_p, decay, rise, gain):
+    # Each trace is a pair of vectors (delay in seconds, intensity).
+    tau_i = fit_decay_lifetime(*intermediate, decay)["lifetime_s"]
+    routes = {}
+    for name, target in {"direct": "P", "sequential": "I"}.items():
+        routes[name] = AntennaKinetics(("D", "I", "P"), [
+            Transition("D", target, 1 / tau_d, "transfer"),
+            Transition("I", "P", 1 / tau_i, "relaxation"),
+            Transition("P", None, 1 / tau_p, "decay"),
+        ])
+    return compare_rise_predictions(
+        routes, {"D": 1.0}, *product, probe="P",
+        rise_window_s=rise, gain_window_s=gain,
+    )
+```
+
+Choose the windows before scoring. All intervals include their lower
+bound and exclude their upper bound. Supply `response=(delays_s, masses)`
+for a measured instrument kernel. Include integration widths in the
+masses when starting from a density. The solver evaluates causal
+populations at shifted delays in linear time, including on irregular
+acquisition grids. The response is shared across hypotheses. Set
+`crossing_level` to an absolute intensity on the experimental scale
+to request first upward crossings. A crossing before the first selected
+point is reported as censored.
+
+Errors use prediction minus observation divided by the maximum absolute
+observed signal in the full channel. This denominator only scales the
+reported errors. The separate `assess_rise_contrast` function compares
+two models across any number of scenarios. It requires the same winner
+and both a normalized RMSE advantage and an RMS separation greater than
+the user-supplied resolution in every requested window. Otherwise
+`preferred` is null. The Eu example uses 0.02 as a descriptive margin
+given approximately 0.01 intensity uncertainty from digitization.
+The absolute error limit is a separate parameter. A model can rank
+first even when neither prediction meets that limit.
+
+## Estimating coexisting transfer pathways
+
+`split_transfer` redistributes a specified pool of first-order transfer
+rates among named targets. The total rate out of the source stays fixed.
+The input graph, background losses, unlisted targets and other kinds of
+events are preserved. Fractions refer to the selected transfer events.
+For the probability of first entry per absorbed photon use
+`first_entry_probabilities` on the resulting network.
+
+```python
+from pyscf_esd import AntennaKinetics, Transition, fit_transfer_branching, split_transfer
+
+network = AntennaKinetics(("donor", "intermediate", "emitter"), [
+    Transition("donor", "intermediate", 2e9, "transfer"),
+    Transition("donor", None, 1e8, "loss"),
+    Transition("intermediate", "emitter", 5e8, "relaxation"),
+    Transition("emitter", None, 1e6, "decay"),
+])
+mixed = split_transfer(network, "donor", {"emitter": 0.3, "intermediate": 0.7},
+                       kind="transfer")
+entries = mixed.first_entry_probabilities(("emitter", "intermediate"), {"donor": 1.})
+
+def profile(times_s, signal, fit, decay, reserved):
+    return fit_transfer_branching(
+        network, {"donor": 1.}, times_s, signal, source="donor",
+        targets=("emitter", "intermediate"), kind="transfer", probe="emitter",
+        fit_window_s=fit, gain_window_s=decay, checks_s={"test": reserved},
+    )
+```
+
+Pass disjoint windows as pairs of times in seconds. The first target
+receives fraction `f` and the second receives `1 - f`. The default grid
+has 1,001 points including both pure limits. Only the fit window selects
+the fraction. Every trial has a single nonnegative gain calibrated on
+the decay window. Checks evaluate the selected parameters without
+refitting. The measured channel peak scales the errors. The same detector
+weights and optional instrument kernel apply throughout.
+
+In a network without return to the donor, the code combines the **raw**
+signals of the two endpoint graphs before calibrating the gain. With
+feedback it propagates a new graph at every trial. A flat profile, tied
+minima or a lack of gain support at the minimum give a null point estimate.
+Inspect `profile["ranges"]` even for a unique minimum. These ranges contain
+the grid points within the specified additive error margin of the best
+score. A broad range can indicate weak resolution. The margin has no
+confidence level.
+
+### Eu in THF with mixed entry
+
+The [joint branching guide](antenna-branching.md) shows how to run the
+same analysis through the standard CLI, include an independently
+calibrated feeding yield, and generate reports and figures.
+
+```console
+python examples/validate_antenna_eu_gd.py --fit-branching --output branching.json
+```
+
+The [Miyazaki et al. data](https://doi.org/10.1021/acs.jpclett.4c02417.s001)
+give an apparent 25.4% entry into ⁵D₁ and 74.6% via ⁵D₂ under selective
+585 nm detection and unit ⁵D₂ to ⁵D₁ feeding. The same total transfer
+rate and decay lifetimes as in the pure-route example are used. The
+39 samples at 0.5–10 ns select the fraction. Relative to the pure cascade,
+the normalized RMSE drops from 10.85% to 2.05% on the fit and from 12.17%
+to 9.30% on the 21 reserved samples at 0.1–0.5 ns. Fitting the entire rise
+instead gives 17.9%. Varying the intermediate lifetime from 1.4 to 1.8 ns
+gives 13.7% to 25.6% direct entry for the primary fit window.
+
+The [published band assignment](https://doi.org/10.1021/acs.jpclett.4c02417)
+supports the selective probe. Two checks explain why the split remains
+conditional on that assignment and on the feeding yield.
+
+- In this sequential model let D and C denote the direct and cascade
+  ⁵D₁ signals before gain calibration. The intermediate population in the
+  pure cascade is B = D − (1 − τ₂/τ₁) C. A pure cascade observed as C + rB
+  with r = q/(1 − q τ₂/τ₁) then reproduces the same scaled curve as the
+  apparent mixture qD + (1 − q)C. The example verifies this identity using
+  a second optical probe. This hypothetical sensitivity does not establish
+  actual spectral overlap.
+- With a selective detector and a feeding yield η below unity, the
+  apparent weight q equals f / [f + η(1 − f)] for true entry fraction f.
+  A free gain absorbs the missing amplitude. At 490 nm the same gain
+  freedom cancels the factor 1 − f for any f below one. At 615 nm the
+  mixed and cascade predictions differ by only 0.024% of the peak in RMS.
+
+Independent detector calibration and a constraint on the feeding yield
+would distinguish an absolute entry fraction from the apparent weight.

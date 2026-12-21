@@ -204,7 +204,8 @@ def write_antenna_html(output: Path, report: dict, *, quantity: Callable) -> Non
     metric("Metal emission after ligand excitation", quant.get("metal_photons_per_ligand_excitation"), "photons per ligand excitation")
     metric("Metal emission after direct excitation", quant.get("metal_photons_per_direct_metal_excitation"), "photons per direct metal excitation")
     if not quant:
-        metric("Total model emission", pl.get("total_photons_per_initial_excitation"), "photons per initial excitation")
+        metric("Prepared-network emission" if "branching" in report else "Total model emission",
+               pl.get("total_photons_per_initial_excitation"), "photons per initial excitation")
     transfer = _mapping(experiment.get("donor_transfer"))
     metric("Transfer rate from matched lifetimes", transfer.get("contrast_rate_s"), "s⁻¹", sigma=transfer.get("rate_sigma_s"))
     metric("Donor lifetime with acceptor", transfer.get("paired_lifetime_s"), "s", sigma=transfer.get("paired_sigma_s"))
@@ -218,7 +219,33 @@ def write_antenna_html(output: Path, report: dict, *, quantity: Callable) -> Non
     conditions = _mapping(report.get("conditions"))
     if conditions:
         overview += '<h3>Sample and calculation conditions</h3><dl class="conditions">' + "".join(f'<dt>{_text(str(key).replace("_", " "))}</dt><dd>{_text(value)}</dd>' for key, value in conditions.items()) + '</dl>'
+    branching = report.get("branching")
+    if branching:
+        from .antenna_branching_output import branching_headline, branching_rows
+
+        overview = '<div class="context"><h3>Transfer branching</h3><p>' + _text(
+            branching_headline(branching)
+        ) + "</p></div>" + overview
     section("overview", "Results at a glance", overview)
+    if branching:
+        content = ("<p>Branching results describe the fitted scenario. General population and "
+                   "emission sections describe the prepared input network.</p>")
+        content += table("Branching estimates and inputs", ("Quantity", "Value"),
+                        ((_text(label), _text(value))
+                         for label, value in branching_rows(branching, quantity)))
+        if branching["reasons"]:
+            content += "<ul>" + "".join(f"<li>{_text(r)}</li>" for r in branching["reasons"]) + "</ul>"
+        content += figure("branching-traces", "Measured traces, branch predictions and fit residuals.",
+                          "Measured and fitted optical traces, emitting-state contributions and residuals by channel.")
+        content += figure("branching-profile", "Sensitivity of the branch fraction to the supplied data and assumptions.",
+                          "Normalized fit error versus direct fraction and, when varied, feeding yield.")
+        content += table("Comparison by trace and time window", ("Trace", "Model", "Window", "Samples", "NRMSE"),
+                         ((_text(name), _text(model.replace("_", " ")), _text(window),
+                           _text(score["n"]), f"{score['nrmse']:.2%}")
+                          for name, trace in branching["traces"].items()
+                          for model, scores in trace["scores"].items() for window, score in scores.items()),
+                         numeric=(3, 4))
+        section("branching", "Transfer branching", content + sources("branching"))
 
     if alignment:
         text = []

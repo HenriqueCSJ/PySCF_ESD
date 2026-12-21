@@ -163,9 +163,14 @@ def format_antenna_report(report: dict) -> str:
         summary.append(("Measured ligand-to-direct metal yield ratio",
                         _quantity(result["apparent_efficiency"], "ratio", result.get("efficiency_sigma"))))
     if "photoluminescence" in report:
-        summary.append(("Model total emission",
+        summary.append(("Prepared-network total emission" if "branching" in report else "Model total emission",
                         _quantity(report["photoluminescence"]["total_photons_per_initial_excitation"],
                                   "photons per absorbed photon")))
+    branching = report.get("branching")
+    if branching:
+        from .antenna_branching_output import branching_headline, branching_rows
+
+        summary.insert(0, ("Transfer branching", branching_headline(branching)))
     if summary:
         _text_section(lines, "Key results")
         _text_fields(lines, summary)
@@ -177,6 +182,18 @@ def format_antenna_report(report: dict) -> str:
         _text_section(lines, "Conditions supplied with the input")
         _text_fields(lines, remaining_conditions)
         _text_sources(lines, report, "data")
+
+    if branching:
+        _text_section(lines, "Transfer branching")
+        _text_note(lines, "Branching results describe the fitted scenario. General population and emission sections describe the prepared input network.")
+        _text_fields(lines, branching_rows(branching, _quantity))
+        for reason in branching["reasons"]:
+            _text_note(lines, reason)
+        channels = [(name, model.replace("_", " "), window, str(score["n"]), f"{score['nrmse']:.2%}")
+                    for name, trace in branching["traces"].items()
+                    for model, scores in trace["scores"].items() for window, score in scores.items()]
+        _text_table(lines, ("Trace", "Model", "Window", "Samples", "NRMSE"), channels, numeric=(3, 4))
+        _text_sources(lines, report, "branching")
 
     if aligned:
         _text_section(lines, "Ligand–metal energy alignment")
@@ -326,6 +343,10 @@ def publish_antenna_report(output: Path, report: dict, *, plots: bool | None = N
         staging = Path(work) / "report"
         staging.mkdir()
         tables = write_antenna_tables(staging, report)
+        if "branching" in report:
+            from .antenna_branching_output import write_branching_tables
+
+            tables += write_branching_tables(staging, report["branching"])
         figures = ()
         plot_status = "disabled"
         if plots is not False:
@@ -333,6 +354,10 @@ def publish_antenna_report(output: Path, report: dict, *, plots: bool | None = N
 
             try:
                 figures = write_antenna_plots(staging, report)
+                if "branching" in report:
+                    from .antenna_branching_output import write_branching_plots
+
+                    figures += write_branching_plots(staging, report["branching"])
             except ModuleNotFoundError as error:
                 if error.name != "matplotlib":
                     raise

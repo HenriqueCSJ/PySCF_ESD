@@ -412,6 +412,19 @@ The same public namespace exports `analytic_uks_triplet_endpoint`, `unrestricted
 
 Their result types are `UKSTripletEndpoint`, `UnrestrictedTDAVerticalSpectrum`, `PySCFTDASOC`, `TDASOCResponse`, `PhosphorescenceResult` and `VibronicPhosphorescenceResult`. The [phosphorescence and open-shell guide](phosphorescence.md) defines their state, spin, units and response conventions and supplies the associated execution examples.
 
+## Antenna branching
+
+`fit_antenna_branching(network, initial, *, source, targets, kind, traces,
+feeding=None, fraction_points=201, yield_points=41, resolution=0.02)`
+takes an `AntennaKinetics` network and a mapping from state to initial
+population. It returns a plain dictionary, including per-channel curves,
+the error profile and an optional physical estimate.
+
+`estimate_feeding_yield(intermediate_signal, destination_signal)` returns
+the ratio of the integrated same-band signals per absorbed photon after two
+selective preparations. Both functions are exported from `pyscf_esd`.
+[Input definitions and examples](antenna-branching.md)
+
 ## Inspect the installed interface
 
 ```python
