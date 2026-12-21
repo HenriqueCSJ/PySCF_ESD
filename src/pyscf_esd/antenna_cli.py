@@ -10,6 +10,7 @@ from pathlib import Path
 from ._harmonic_golden_rule import HarmonicBroadening, HarmonicPreparation
 from ._output import Progress, add_verbosity_argument, report_progress, using_progress
 from .antenna_alignment import diagnose_antenna_alignment
+from .antenna_branching_fit import fit_antenna_branching
 from .antenna_emission import EmissionLine
 from .antenna_experiment import (
     estimate_donor_transfer, estimate_metal_brightness, estimate_metal_decay, estimate_sensitization,
@@ -106,7 +107,7 @@ def replay_antenna_data(data) -> dict:
         raise ValueError("prepared antenna model requires schema_version 1")
     allowed = {"schema_version", "states", "rates", "transfers", "emission_lines", "conditions",
                "initial", "times_s", "horizon_s", "first_hit", "spectrum", "quantification", "experiment",
-               "energy_alignment", "references"}
+               "energy_alignment", "references", "branching"}
     unknown = data.keys() - allowed
     if unknown:
         raise ValueError(f"unknown prepared antenna fields: {', '.join(sorted(unknown))}")
@@ -160,6 +161,9 @@ def replay_antenna_data(data) -> dict:
         report["quantification"] = quantify_antenna(
             model.network, data["initial"], horizon_s=data.get("horizon_s"), **data["quantification"],
         )
+    if "branching" in data:
+        report_progress("Profiling the transfer branches against the supplied optical traces")
+        report["branching"] = fit_antenna_branching(model.network, data["initial"], **data["branching"])
     report = {"schema_version": 1, **supplemental, **report}
     report["references"] = antenna_references(report, data.get("references", ()))
     return report

@@ -66,7 +66,7 @@ _PAPERS = {
         "https://doi.org/10.59161/JCGM100-2008E",
     ),
 }
-_SECTIONS = {"data", "energy_alignment", "kinetics", "transfer", "emission", "brightness", "experiment"}
+_SECTIONS = {"data", "energy_alignment", "kinetics", "transfer", "emission", "brightness", "experiment", "branching"}
 _DOI = re.compile(r"10\.\d{4,9}/[^\s]+", re.IGNORECASE)
 
 

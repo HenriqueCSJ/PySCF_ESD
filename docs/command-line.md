@@ -55,6 +55,12 @@ bibliography. Install the `plots` extra to render plots as PNG and SVG.
 The default renders plots when Matplotlib is available.
 [Input format and units](antenna-kinetics.md#command-line-replay)
 
+Add `branching` to fit competing transfer paths to calibrated or relative
+optical traces. Both types produce the same report formats. The reports
+identify conditional fits and preserve trace windows, residuals and
+the error profile. See the [branching input and examples](antenna-branching.md)
+or run `man pyscf-esd-antenna` where the installed manual is available.
+
 Add a `quantification` block for first-arrival probabilities, forward and
 back rates, a dark-loss budget, direct-metal and ligand-excited yields, and
 a wavelength-resolved brightness analysis. For measured lifetimes and

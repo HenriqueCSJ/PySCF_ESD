@@ -7,6 +7,8 @@ from .anharmonic_sampling import (
     PhasedPeriodicScan, PhasedRotorDipole, evaluate_rotor_samples, phase_periodic_scan, resample_periodic,
 )
 from .antenna_alignment import diagnose_antenna_alignment
+from .antenna_branching import fit_transfer_branching, split_transfer
+from .antenna_branching_fit import estimate_feeding_yield, fit_antenna_branching
 from .antenna_kinetics import AntennaKinetics, Transition
 from .antenna_electronic import SOCStateInteraction, diagonalize_soc, transform_coupling
 from .antenna_emission import EmissionLine
@@ -14,6 +16,7 @@ from .antenna_experiment import (
     estimate_donor_transfer, estimate_metal_brightness, estimate_metal_decay, estimate_sensitization,
 )
 from .antenna_observables import quantify_antenna
+from .antenna_rise import assess_rise_contrast, compare_rise_predictions, fit_decay_lifetime, gaussian_response
 from .antenna_pyscf import cas_one_electron_matrix_element, cas_spin_one_electron_matrix_element
 from .antenna_transfer import TransferChannel, golden_rule_transfer_rate, harmonic_fcwd, sampled_spectral_overlap
 from .antenna_workflow import AntennaPhotophysics, broaden_antenna_emission, emission_wavenumber_from_levels
@@ -61,10 +64,12 @@ __all__ = [
     "AntennaKinetics", "Transition",
     "AntennaPhotophysics", "EmissionLine", "SOCStateInteraction", "TransferChannel",
     "diagnose_antenna_alignment",
+    "fit_transfer_branching", "split_transfer", "fit_antenna_branching", "estimate_feeding_yield",
     "broaden_antenna_emission", "diagonalize_soc", "emission_wavenumber_from_levels",
     "cas_one_electron_matrix_element", "cas_spin_one_electron_matrix_element",
     "estimate_donor_transfer", "estimate_metal_brightness", "estimate_metal_decay",
     "estimate_sensitization", "quantify_antenna",
+    "assess_rise_contrast", "compare_rise_predictions", "fit_decay_lifetime", "gaussian_response",
     "golden_rule_transfer_rate", "harmonic_fcwd", "sampled_spectral_overlap", "transform_coupling",
     "EnergyModeAssessment", "EnergyCorrectedNonradiativeResult", "assess_anharmonic_energy_mode",
     "run_energy_corrected_nonradiative",

@@ -1,0 +1,57 @@
+.TH PYSCF-ESD-ANTENNA 1
+.SH NAME
+pyscf-esd-antenna \- evaluate a prepared lanthanide antenna model
+.SH SYNOPSIS
+.B pyscf-esd antenna
+.I MODEL.json
+.RB [ \-\-output " DIR"]
+.RB [ \-\-plots | \-\-no-plots ]
+.RB [ \-\-verbosity " 0|1|2|3"]
+.SH DESCRIPTION
+Read a version 1 JSON input and propagate a first-order kinetic network.
+The optional
+.B branching
+block fits direct and sequential transfer to optical traces using a fixed
+total donor transfer rate.
+It can use calibrated probe weights, the instrument response, and an
+intermediate feeding yield or bounds from selective-excitation measurements.
+The two entry states are ordered with the direct destination first.
+.SH OPTIONS
+.TP
+.BI \-\-output " DIR"
+Use a new result directory.
+The default replaces the input extension with .antenna.
+.TP
+.B \-\-plots
+Require Matplotlib and generate PNG and SVG when curves are available.
+.TP
+.B \-\-no-plots
+Write the reports and numerical exports without figures.
+.TP
+.BI \-\-verbosity " N"
+Set progress verbosity (0 to 3).
+Progress is written to standard error.
+The numerical report path is written to standard output.
+.SH BRANCHING INPUT
+Provide state labels, kinetic rates in inverse seconds, and trace times in seconds.
+Each trace names its emitting-state weights and uses either a fixed gain
+or a gain window separate from the fit and check windows.
+Fit and check windows include the start and exclude the end.
+A selective feeding calibration uses the same resolved emission band per
+absorbed photon under independent intermediate and destination preparations.
+A normalized trace with assumed detector weights can yield a conditional
+fit with no physical fraction reported.
+.SH OUTPUT
+The result directory contains report.html, report.txt and antenna.json.
+A branching fit adds branching-traces.csv and branching-profile.csv, with
+matching PNG and SVG figures when plotting is enabled.
+Profile ranges use a descriptive error tolerance and have no confidence level.
+.SH EXAMPLES
+.nf
+python examples/antenna_branching_reports.py branch-inputs
+pyscf-esd antenna branch-inputs/eu-thf.json --output eu-thf.antenna --plots
+.fi
+.SH SEE ALSO
+.UR https://pyscf-esd.readthedocs.io/en/latest/antenna-branching.html
+PySCF ESD antenna branching guide
+.UE
