@@ -82,6 +82,43 @@ class BranchingFitTests(unittest.TestCase):
         self.assertIsNone(fit["fraction"])
         self.assertIn("lack independent calibration", " ".join(fit["reasons"]))
 
+    def test_free_gain_with_bounded_yield_can_hide_a_continuous_ridge(self):
+        # Even independently measured yield bounds are not a point calibration.
+        # With selective lower-state detection, these two branches have the
+        # same shape after gain fitting at any fixed effective mixing weight.
+        network = AntennaKinetics(("D", "U", "L"), (
+            Transition("D", "U", 1.e9, "transfer"),
+            Transition("U", "L", 4.e8, "IC"),
+            Transition("L", None, 1.e7, "loss"),
+        ))
+        truth = AntennaKinetics(network.states, (
+            Transition("D", "L", .35e9, "transfer"),
+            Transition("D", "U", .65e9, "transfer"),
+            Transition("U", "L", .2e9, "IC"),
+            Transition("U", None, .2e9, "dark"),
+            Transition("L", None, 1.e7, "loss"),
+        ))
+        times = np.linspace(0., 80.e-9, 81)
+        signal = truth.populations(times, self.initial)[:, 2]
+        fit = fit_antenna_branching(network, self.initial, **(self.options | {
+            "feeding": {"kind": "IC", "loss_kind": "dark", "yield_bounds": [.4, .6]},
+            "traces": {"Lower": {"times_s": times, "signal": signal, "probe": "L",
+                                 "probe_origin": "calibrated", "fit_window_s": [0., 20.e-9],
+                                 "gain_window_s": [20.e-9, 81.e-9]}},
+        }))
+        self.assertAlmostEqual(fit["conditional_fraction"], .35)
+        self.assertIsNone(fit["fraction"])
+        self.assertIn("independently", " ".join(fit["reasons"]))
+
+    def test_selective_calibration_of_recycled_intermediate_is_rejected(self):
+        # An exit through T can still reach L. The measured same-band ratio
+        # includes those arrivals, while the fitted per-exit yield does not.
+        network = AntennaKinetics(self.states, self.network.transitions + (
+            Transition("T", "L", 3.e7, "return"),
+        ))
+        with self.assertRaisesRegex(ValueError, "eventual feeding"):
+            fit_antenna_branching(network, self.initial, **self.options)
+
     def test_unsupported_yield_bounds_and_reused_samples_rejected(self):
         with self.assertRaisesRegex(ValueError, "adjustable exit"):
             fit_antenna_branching(self.network, self.initial, **(self.options | {

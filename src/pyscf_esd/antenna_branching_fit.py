@@ -27,7 +27,10 @@ def estimate_feeding_yield(intermediate_signal: float, destination_signal: float
     Supply photons (or common-scale counts) per absorbed pump photon, first
     after preparing the intermediate alone and then the destination alone.
     The relaxed destination must have the same emission response under
-    both preparations. Remove overlapping emission before integration.
+    both preparations. Integrate the complete decay and remove overlapping
+    emission. This ratio estimates eventual arrival at the destination.
+    It equals the immediate feeding yield if no competing exit can later
+    populate that destination.
     """
     first = _nonnegative_scalar(intermediate_signal, "intermediate_signal")
     second = _nonnegative_scalar(destination_signal, "destination_signal")
@@ -187,6 +190,51 @@ def _trace_result(trace, initial, models):
             "response": {"delays_s": trace["delays"].tolist(), "masses": trace["mass"].tolist()}}
 
 
+def _validate_selective_calibration(network, intermediate, direct):
+    """Reject a same-band yield ratio when it includes indirect arrivals."""
+    destination = network.states.index(direct)
+    for edge in network.transitions:
+        if (edge.source == intermediate and edge.rate_s > 0
+                and edge.target not in (None, intermediate, direct)
+                and network._reachable[destination, network.states.index(edge.target)]):
+            raise ValueError(
+                "Selective excitation measures eventual feeding when a competing exit can reach "
+                "the destination. Supply independently determined per-exit yield bounds instead."
+            )
+
+
+def _resolve_fraction_sensitivity(fraction, feeding_yield, bounds, signals):
+    """Check whether a change in yield can cancel the fraction sensitivity.
+
+    Use derivatives of the fitted signal after re-estimating any nuisance
+    detector gains. A finite grid can give a unique minimum on a continuous
+    ridge. Distinct signal derivatives guard against that discretization.
+    """
+    step = 1.e-6
+
+    def slope(x, limits, signal):
+        low = max(x - step, limits[0])
+        high = min(x + step, limits[1])
+        return (signal(high) - signal(low)) / (high - low)
+
+    fraction_slope = slope(fraction, (0., 1.), lambda f: signals(f, feeding_yield))
+    fraction_norm = np.linalg.norm(fraction_slope)
+    if fraction_norm < 1.e-10:
+        return False
+    if bounds[0] == bounds[1]:
+        return True
+
+    yield_slope = slope(feeding_yield, bounds, lambda eta: signals(fraction, eta))
+    yield_norm = np.linalg.norm(yield_slope)
+    if yield_norm < 1.e-10:
+        return True
+    unit = yield_slope / yield_norm
+    projected = (fraction_slope @ unit) * unit
+    # The relative tolerance allows for first-order derivative error at
+    # either physical boundary and numerical noise from kinetic propagation.
+    return np.linalg.norm(fraction_slope - projected) > 1.e-5 * fraction_norm
+
+
 def fit_antenna_branching(
     network: AntennaKinetics,
     initial: Mapping[str, float],
@@ -215,8 +263,10 @@ def fit_antenna_branching(
     equal weight. The profile margin is additive in normalized RMSE and
     describes sensitivity over the supplied domain without a confidence
     level. A numerical optimum under assumed optics is returned separately
-    from the physical estimate. A report also preserves the pure endpoints,
-    fitted signals, per-state contributions and withheld-window scores.
+    from the physical estimate. The local signal sensitivity is checked
+    after profiling detector gains, so a unique grid minimum alone does
+    not imply that fraction and yield can be separated. A report preserves
+    pure endpoints, fitted signals, state contributions and check scores.
     """
     if isinstance(targets, str) or len(targets) != 2 or len(set(targets)) != 2:
         raise ValueError("two ordered and distinct targets are required")
@@ -242,6 +292,11 @@ def fit_antenna_branching(
 
     def split(base, f):
         return split_transfer(base, source, {direct: f, intermediate: 1. - f}, kind=kind)
+
+    if feed and feed["origin"] == "selective_excitation":
+        # Test all paths that can be enabled by the adjustable branches.
+        topology = split(change_yield(feed["maximum_feeding_yield"]), .5)
+        _validate_selective_calibration(topology, intermediate, direct)
 
     for i, eta in enumerate(yields):
         base = change_yield(eta)
@@ -290,9 +345,21 @@ def fit_antenna_branching(
         reasons.append("The feeding yield and all fitted channel amplitudes lack independent calibration.")
     if not unique_branch or ranges == [[0., 1.]]:
         reasons.append("The profile does not resolve a transfer fraction on the supplied grid.")
-    physical = unique_branch and not reasons
     trial_f = float(fractions[col])
     trial_eta = float(yields[row])
+
+    def fit_signals(f, eta):
+        model = split(change_yield(eta), f)
+        parts = []
+        for trace in fit_channels:
+            mask = trace["masks"]["fit"]
+            predicted = _prediction(_optical_signal(model, initial, trace), trace)[1]
+            parts.append(predicted[mask] / (trace["peak"] * np.sqrt(mask.sum())))
+        return np.concatenate(parts)
+
+    if not reasons and not _resolve_fraction_sensitivity(trial_f, trial_eta, bounds, fit_signals):
+        reasons.append("Fraction changes cannot be resolved independently of yield and detector scaling.")
+    physical = unique_branch and not reasons
     base = change_yield(trial_eta)
     fitted = split(base, trial_f)
     entries = fitted.first_entry_probabilities(targets, initial)
